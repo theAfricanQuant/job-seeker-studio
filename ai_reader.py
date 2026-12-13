@@ -91,9 +91,12 @@ def api_key() -> str:
     return ""
 
 
-def enabled() -> bool:
+def enabled(key: str | None = None) -> bool:
     flag = os.environ.get("FIELD_NOTES_AI", "").strip().lower()
-    return flag in {"1", "true", "on", "yes"} and bool(api_key())
+    if flag not in {"1", "true", "on", "yes"}:
+        return False
+    resolved = (key if key is not None else api_key()).strip()
+    return bool(resolved)
 
 
 def _letters(value: str) -> str:
@@ -113,10 +116,13 @@ def split_heading_line(line: str) -> tuple[str, str] | None:
 
 
 def _post(state: dict, key: str, questions: dict | None = None) -> dict:
+    resolved_key = (key or "").strip()
+    if not resolved_key or not enabled(resolved_key):
+        raise Unavailable("AI reader is disabled or missing TypeSafe API key")
     body = json.dumps({"state": state, "model": MODEL, "questions": questions or _QUESTION}).encode()
     request = urllib.request.Request(
         ENDPOINT, data=body,
-        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+        headers={"Authorization": "Bearer " + resolved_key, "Content-Type": "application/json"},
     )
     last: Exception | None = None
     for attempt in range(3):
@@ -181,9 +187,10 @@ def merge_units(lines: list[str]) -> list[str]:
 def classify(lines: list[str], key: str | None = None) -> list[dict]:
     """Label every unit. Raises :class:`Unavailable` if too much of it failed."""
     lines = merge_units(lines)
-    key = key or api_key()
-    if not key:
-        raise Unavailable("no TypeSafe API key")
+    resolved_key = (key if key is not None else api_key()).strip()
+    if not resolved_key or not enabled(resolved_key):
+        raise Unavailable("no TypeSafe API key" if not resolved_key else "FIELD_NOTES_AI is disabled")
+    key = resolved_key
     todo = [index for index, line in enumerate(lines[:MAX_LINES]) if line.strip()]
     if not todo:
         raise Unavailable("nothing to read")
@@ -208,7 +215,10 @@ def classify(lines: list[str], key: str | None = None) -> list[dict]:
 
 def _ask(instructions: str, criteria: dict, state, key: str | None = None) -> tuple[str, float]:
     """One bounded Choice question. Returns (chosen option key, confidence)."""
-    payload = _post(state, key or api_key(), {"line_type": {"type": "choice", "instructions": instructions, "criteria": criteria}})
+    resolved_key = (key if key is not None else api_key()).strip()
+    if not resolved_key or not enabled(resolved_key):
+        raise Unavailable("no TypeSafe API key" if not resolved_key else "FIELD_NOTES_AI is disabled")
+    payload = _post(state, resolved_key, {"line_type": {"type": "choice", "instructions": instructions, "criteria": criteria}})
     answer = payload["answers"]["line_type"]
     return str(answer["choice"]), float(answer.get("confidence", 0.0))
 
@@ -282,7 +292,7 @@ def _plain_language(line: str) -> str:
     if not text:
         return ""
     text = re.sub(r"\s*\(([^)]*)\)\s*", lambda m: " — " + m.group(1).strip(), text, count=1)
-    text = re.sub(r"^\s*([A-Za-zÀ-ÿ ]{2,25}?)\s*[:—–]\s*(.+)$", r"\1 — \2", text)
+    text = re.sub(r"^\s*((?:[^\W\d_]| ){2,25}?)\s*[:—–]\s*(.+)$", r"\1 — \2", text)
     return re.sub(r"\s+", " ", text).strip()[:60]
 
 

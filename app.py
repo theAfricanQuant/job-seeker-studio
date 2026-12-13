@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import unicodedata
 import zipfile
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -41,6 +42,7 @@ CV_STUDIO_RUNTIME = APP_ROOT / "cv_studio_runtime"
 PROFILE_FILE = DATA_ROOT / "profile.json"
 JOB_CACHE_FILE = DATA_ROOT / "job_matches.json"
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
+MAX_IMPORT_TEXT_BYTES = 512 * 1024
 # A photo or a scan carries no text layer: the reader cannot see it, and we say so plainly
 # instead of handing back a half-empty profile.
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".tif", ".tiff", ".bmp", ".heic", ".heif"}
@@ -185,6 +187,13 @@ def empty_profile() -> dict:
     }
 
 
+def _resolve_profile_records(profile: dict, array_key: str, text_key: str, limit: int) -> list[dict]:
+    """Prefer edited `*_text` form fields whenever present so stale arrays never shadow edits."""
+    if text_key in profile and profile[text_key] is not None:
+        return normalize_records(profile[text_key], limit)
+    return normalize_records(profile.get(array_key, []), limit)
+
+
 def write_profile(profile: dict, workspace_token: str) -> dict:
     ensure_workspace(workspace_token)
     clean = {
@@ -194,9 +203,9 @@ def write_profile(profile: dict, workspace_token: str) -> dict:
         "location": str(profile.get("location", "")).strip()[:100],
         "headline": str(profile.get("headline", "")).strip()[:220],
         "skills": normalize_skills(profile.get("skills", [])),
-        "experiences": normalize_records(profile.get("experiences", profile.get("experience_text", "")), 8),
-        "education": normalize_records(profile.get("education", profile.get("education_text", "")), 6),
-        "projects": normalize_records(profile.get("projects", profile.get("project_text", "")), 6),
+        "experiences": _resolve_profile_records(profile, "experiences", "experience_text", 8),
+        "education": _resolve_profile_records(profile, "education", "education_text", 6),
+        "projects": _resolve_profile_records(profile, "projects", "project_text", 6),
         "languages": normalize_skills(profile.get("languages", [])),
         "source_excerpt": str(profile.get("source_excerpt", "")).strip()[:12000],
         "cv_template": str(profile.get("cv_template", "ats-plain")).strip().lower() if str(profile.get("cv_template", "ats-plain")).strip().lower() in CV_TEMPLATES else "ats-plain",
@@ -235,7 +244,7 @@ def normalize_records(value: object, limit: int) -> list[dict]:
                 "subtitle": fields[1] if len(fields) > 1 else "",
                 "dates": fields[2] if len(fields) > 2 else "",
                 "location": fields[3] if len(fields) > 3 else "",
-                "bullets": [line.removeprefix("-").strip() for line in lines[1:] if line.removeprefix("-").strip()],
+                "bullets": [re.sub(r"^(?:[-*•●▪‣])\s*", "", line).strip() for line in lines[1:] if re.sub(r"^(?:[-*•●▪‣])\s*", "", line).strip()],
             })
     else:
         records = value if isinstance(value, list) else []
@@ -258,15 +267,354 @@ INVISIBLE_CHARS = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad")
 
 
 def normalize_text(text: str) -> str:
-    """Strip the invisible characters PDF and Word extractors sprinkle through a CV.
+    """Normalise Unicode accents to NFC and strip invisible extractor characters.
 
     Word exports and `pdftotext` emit zero-width spaces inside field labels
-    ("Name:\u200b Ricky"), which silently breaks every pattern that follows.
+    ("Name:\u200b Ricky") and decomposed accents ("Gonza\u0301lez"), which silently
+    break downstream patterns unless normalised first.
     """
+    text = unicodedata.normalize("NFC", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = text.translate(INVISIBLE_CHARS)
     for space in ("\u00a0", "\u202f", "\u2007", "\u2009", "\u2002"):
         text = text.replace(space, " ")
     return text
+
+
+class _PdfSpan:
+    __slots__ = ("x0", "y0", "x1", "y1", "text")
+
+    def __init__(self, x0: float, y0: float, x1: float, y1: float, text: str) -> None:
+        self.x0 = x0
+        self.y0 = y0
+        self.x1 = x1
+        self.y1 = y1
+        self.text = text
+
+    @property
+    def h(self) -> float:
+        return max(1.0, self.y1 - self.y0)
+
+    @property
+    def ymid(self) -> float:
+        return 0.5 * (self.y0 + self.y1)
+
+
+def _group_pdf_rows(spans: list[_PdfSpan]) -> list[list[_PdfSpan]]:
+    if not spans:
+        return []
+    ordered = sorted(spans, key=lambda span: (span.y0, span.x0))
+    rows: list[list[_PdfSpan]] = []
+    row_y0 = row_y1 = 0.0
+    for span in ordered:
+        if not rows:
+            rows.append([span])
+            row_y0, row_y1 = span.y0, span.y1
+            continue
+        row_h = max(1.0, row_y1 - row_y0)
+        row_mid = 0.5 * (row_y0 + row_y1)
+        min_h = min(row_h, span.h)
+        overlap = min(row_y1, span.y1) - max(row_y0, span.y0)
+        if overlap >= 0.45 * min_h and abs(span.ymid - row_mid) <= 0.45 * min_h:
+            rows[-1].append(span)
+            row_y0 = min(row_y0, span.y0)
+            row_y1 = max(row_y1, span.y1)
+        else:
+            rows.append([span])
+            row_y0, row_y1 = span.y0, span.y1
+    return rows
+
+
+def _render_pdf_column(spans: list[_PdfSpan]) -> list[str]:
+    rows = _group_pdf_rows(spans)
+    if not rows:
+        return []
+    heights = sorted(max(span.h for span in row) for row in rows)
+    median_h = heights[len(heights) // 2]
+    lines: list[str] = []
+    prev_y1: float | None = None
+    for row in rows:
+        ordered = sorted(row, key=lambda span: span.x0)
+        row_y0 = min(span.y0 for span in ordered)
+        row_y1 = max(span.y1 for span in ordered)
+        if prev_y1 is not None and (row_y0 - prev_y1) > 0.9 * median_h:
+            lines.append("")
+        parts = [ordered[0].text]
+        for previous, current in zip(ordered, ordered[1:]):
+            gap = current.x0 - previous.x1
+            parts.append(("   " if gap > 18.0 else " ") + current.text)
+        lines.append("".join(parts))
+        prev_y1 = row_y1
+    return lines
+
+
+def _is_pdf_date_rail(spans: list[_PdfSpan]) -> bool:
+    """Detect a narrow margin rail holding only dates, locations, work modes, or section labels."""
+    rows = [" ".join(span.text for span in sorted(row, key=lambda item: item.x0)).strip() for row in _group_pdf_rows(spans)]
+    non_empty = [row for row in rows if row]
+    if not non_empty:
+        return False
+    known_headings = {heading_key(name) for name in EXPERIENCE_HEADINGS + EDUCATION_HEADINGS + SECTION_BREAKS}
+    meta_count = 0
+    for row in non_empty:
+        cleaned = clean_cv_line(row)
+        stripped_meta = strip_work_mode(clean_cv_line(DATE_PATTERN.sub(" ", cleaned))).strip(" ,;:|·•–—-")
+        if (
+            DATE_PATTERN.fullmatch(cleaned)
+            or re.fullmatch(r"(?:19|20)\d{2}", cleaned)
+            or not stripped_meta
+            or stripped_meta.lower() == "distance learning"
+            or looks_like_place(stripped_meta)
+            or heading_key(cleaned) in known_headings
+        ):
+            meta_count += 1
+    return (meta_count / len(non_empty)) >= 0.6
+
+
+def _is_pdf_compact_table(left_spans: list[_PdfSpan], right_spans: list[_PdfSpan]) -> bool:
+    """Keep short row-aligned tables (such as a 3-row language proficiency matrix) on single rows."""
+    left_rows = _group_pdf_rows(left_spans)
+    right_rows = _group_pdf_rows(right_spans)
+    if len(left_rows) <= 4 and len(right_rows) <= 4:
+        right_texts = [" ".join(span.text for span in row) for row in right_rows]
+        if all(len(text.split()) <= 3 for text in right_texts):
+            return True
+    return False
+
+
+def _split_pdf_region(spans: list[_PdfSpan], page_width: float, depth: int = 0) -> list[str]:
+    if not spans:
+        return []
+    min_x = min(span.x0 for span in spans)
+    max_x = max(span.x1 for span in spans)
+    region_w = max_x - min_x
+    if depth >= 3 or len(spans) < 6 or region_w < 140.0:
+        return _render_pdf_column(spans)
+
+    min_gutter = max(14.0, 0.024 * page_width)
+    half_gutter = 0.5 * min_gutter
+    min_major_col = 100.0 if depth == 0 else 65.0
+    best_score: tuple[int, int, float] | None = None
+    best_plan: list[tuple[str, list[_PdfSpan], list[_PdfSpan], list[_PdfSpan]]] | None = None
+
+    x_cut = min_x + 0.14 * region_w
+    end_x = max_x - 0.14 * region_w
+    ordered_by_y = sorted(spans, key=lambda span: (span.y0, span.x0))
+
+    while x_cut <= end_x:
+        blockers = [span for span in ordered_by_y if span.x0 < x_cut + half_gutter and span.x1 > x_cut - half_gutter]
+        merged_blockers: list[tuple[float, float]] = []
+        for y0, y1 in sorted((span.y0 - 0.5, span.y1 + 0.5) for span in blockers):
+            if merged_blockers and y0 <= merged_blockers[-1][1]:
+                merged_blockers[-1] = (merged_blockers[-1][0], max(merged_blockers[-1][1], y1))
+            else:
+                merged_blockers.append((y0, y1))
+
+        bands: list[tuple[str, list[_PdfSpan]]] = []
+        cursor = 0
+        for block_y0, block_y1 in merged_blockers:
+            before: list[_PdfSpan] = []
+            during: list[_PdfSpan] = []
+            while cursor < len(ordered_by_y):
+                span = ordered_by_y[cursor]
+                if span.y1 <= block_y0:
+                    before.append(span)
+                    cursor += 1
+                elif span.y0 < block_y1:
+                    during.append(span)
+                    cursor += 1
+                else:
+                    break
+            if before:
+                bands.append(("clear", before))
+            if during:
+                bands.append(("full", during))
+        if cursor < len(ordered_by_y):
+            bands.append(("clear", ordered_by_y[cursor:]))
+
+        valid_span_count = 0
+        min_side_rows = 0
+        narrowest_gutter = 9999.0
+        has_valid_band = False
+        plan: list[tuple[str, list[_PdfSpan], list[_PdfSpan], list[_PdfSpan]]] = []
+
+        for kind, band_spans in bands:
+            if kind == "full":
+                plan.append(("full", band_spans, [], []))
+                continue
+            left = [span for span in band_spans if span.x1 <= x_cut - half_gutter]
+            right = [span for span in band_spans if span.x0 >= x_cut + half_gutter]
+            if left and right:
+                both_start_y = max(min(span.y0 for span in left), min(span.y0 for span in right))
+                lead_in = [span for span in band_spans if span.y1 <= both_start_y + 2.0]
+                rem_left = [span for span in left if span.y1 > both_start_y + 2.0]
+                rem_right = [span for span in right if span.y1 > both_start_y + 2.0]
+            else:
+                lead_in, rem_left, rem_right = [], left, right
+
+            left_rows = _group_pdf_rows(rem_left)
+            right_rows = _group_pdf_rows(rem_right)
+            left_h = (max(span.y1 for span in rem_left) - min(span.y0 for span in rem_left)) if rem_left else 0.0
+            right_h = (max(span.y1 for span in rem_right) - min(span.y0 for span in rem_right)) if rem_right else 0.0
+            y_overlap = (
+                min(max(span.y1 for span in rem_left), max(span.y1 for span in rem_right))
+                - max(min(span.y0 for span in rem_left), min(span.y0 for span in rem_right))
+            ) if (rem_left and rem_right) else 0.0
+            gutter_left = max((span.x1 for span in rem_left), default=0.0)
+            gutter_right = min((span.x0 for span in rem_right), default=0.0)
+            gutter_w = gutter_right - gutter_left
+            left_w = (gutter_left - min(span.x0 for span in rem_left)) if rem_left else 0.0
+            right_w = (max(span.x1 for span in rem_right) - gutter_right) if rem_right else 0.0
+
+            if (
+                len(left_rows) >= 3
+                and len(right_rows) >= 3
+                and left_h >= 40.0
+                and right_h >= 40.0
+                and y_overlap >= 35.0
+                and gutter_w >= min_gutter
+                and left_w >= 45.0
+                and right_w >= 45.0
+                and max(left_w, right_w) >= min_major_col
+                and not _is_pdf_date_rail(rem_left)
+                and not _is_pdf_date_rail(rem_right)
+                and not _is_pdf_compact_table(rem_left, rem_right)
+            ):
+                has_valid_band = True
+                valid_span_count += len(rem_left) + len(rem_right)
+                min_side_rows += min(len(left_rows), len(right_rows))
+                narrowest_gutter = min(narrowest_gutter, gutter_w)
+                if lead_in:
+                    plan.append(("full", lead_in, [], []))
+                plan.append(("cols", [], rem_left, rem_right))
+            else:
+                plan.append(("full", band_spans, [], []))
+
+        if has_valid_band:
+            score = (valid_span_count, min_side_rows, round(narrowest_gutter, 1))
+            if best_score is None or score > best_score:
+                best_score = score
+                best_plan = plan
+        x_cut += 2.0
+
+    if best_plan is None:
+        return _render_pdf_column(spans)
+
+    output: list[str] = []
+    for kind, full_spans, left_spans, right_spans in best_plan:
+        if output and output[-1] != "":
+            output.append("")
+        if kind == "full":
+            output.extend(_render_pdf_column(full_spans))
+        else:
+            output.extend(_split_pdf_region(left_spans, page_width, depth + 1))
+            if output and output[-1] != "":
+                output.append("")
+            output.extend(_split_pdf_region(right_spans, page_width, depth + 1))
+    return output
+
+
+def _parse_pdftotext_bbox_xml(xml_text: str) -> str:
+    cleaned_xml = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", xml_text)
+    start_idx = cleaned_xml.find("<html")
+    if start_idx < 0:
+        start_idx = cleaned_xml.find("<doc")
+    if start_idx < 0:
+        return ""
+    root = ElementTree.fromstring(cleaned_xml[start_idx:])
+    pages = [elem for elem in root.iter() if elem.tag.rsplit("}", 1)[-1] == "page"]
+    if not pages:
+        return ""
+    all_lines: list[str] = []
+    total_words = 0
+    for page in pages:
+        page_width = float(page.attrib.get("width", "595.0") or 595.0)
+        spans: list[_PdfSpan] = []
+        for line_elem in page.iter():
+            if line_elem.tag.rsplit("}", 1)[-1] != "line":
+                continue
+            words = [
+                word for word in line_elem
+                if word.tag.rsplit("}", 1)[-1] == "word" and (word.text or "").strip()
+            ]
+            if not words:
+                continue
+            total_words += len(words)
+            words.sort(key=lambda word: float(word.attrib.get("xMin", "0")))
+            group = [words[0]]
+            for word in words[1:]:
+                prev = group[-1]
+                prev_x1 = float(prev.attrib.get("xMax", "0"))
+                prev_h = max(6.0, float(prev.attrib.get("yMax", "0")) - float(prev.attrib.get("yMin", "0")))
+                word_x0 = float(word.attrib.get("xMin", "0"))
+                if word_x0 - prev_x1 > max(14.0, 1.6 * prev_h):
+                    spans.append(_PdfSpan(
+                        min(float(item.attrib.get("xMin", "0")) for item in group),
+                        min(float(item.attrib.get("yMin", "0")) for item in group),
+                        max(float(item.attrib.get("xMax", "0")) for item in group),
+                        max(float(item.attrib.get("yMax", "0")) for item in group),
+                        " ".join((item.text or "").strip() for item in group),
+                    ))
+                    group = [word]
+                else:
+                    group.append(word)
+            spans.append(_PdfSpan(
+                min(float(item.attrib.get("xMin", "0")) for item in group),
+                min(float(item.attrib.get("yMin", "0")) for item in group),
+                max(float(item.attrib.get("xMax", "0")) for item in group),
+                max(float(item.attrib.get("yMax", "0")) for item in group),
+                " ".join((item.text or "").strip() for item in group),
+            ))
+        page_lines = _split_pdf_region(spans, page_width)
+        if page_lines:
+            if all_lines and all_lines[-1] != "":
+                all_lines.append("")
+            all_lines.extend(page_lines)
+    return "\n".join(all_lines) if total_words > 0 else ""
+
+
+def _extract_pdf_text(path: Path) -> str:
+    bbox_cmd = ["pdftotext", "-enc", "UTF-8", "-bbox-layout", str(path), "-"]
+    try:
+        bbox_res = subprocess.run(bbox_cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+        parsed = _parse_pdftotext_bbox_xml(bbox_res.stdout)
+        if parsed.strip():
+            return parsed
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ElementTree.ParseError, ValueError):
+        pass
+    fallback_cmd = ["pdftotext", "-enc", "UTF-8", str(path), "-"]
+    try:
+        result = subprocess.run(fallback_cmd, check=True, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
+        return result.stdout
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise ValueError("This PDF could not be read. Try a text-based PDF or a .docx/.txt CV.") from error
+
+
+def _extract_docx_text(path: Path) -> str:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            xml = archive.read("word/document.xml")
+        root = ElementTree.fromstring(xml)
+    except (KeyError, zipfile.BadZipFile, ElementTree.ParseError, OSError) as error:
+        raise ValueError("This .docx file could not be read.") from error
+    paragraphs: list[str] = []
+    for node in root.iter():
+        if node.tag.rsplit("}", 1)[-1] != "p":
+            continue
+        chunks: list[str] = []
+        for child in node.iter():
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag == "t" and child.text:
+                chunks.append(child.text)
+            elif tag in {"tab", "ptab"}:
+                chunks.append("\t")
+            elif tag in {"br", "cr"}:
+                chunks.append("\n")
+        for subline in "".join(chunks).split("\n"):
+            cleaned = subline.strip(" \r")
+            if cleaned.strip():
+                paragraphs.append(cleaned)
+    return "\n".join(paragraphs)
 
 
 def extract_text(path: Path) -> str:
@@ -276,26 +624,9 @@ def extract_text(path: Path) -> str:
 def raw_extract_text(path: Path) -> str:
     extension = path.suffix.lower()
     if extension == ".pdf":
-        command = ["pdftotext", "-layout", str(path), "-"]
-        try:
-            result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=20)
-            return result.stdout
-        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            raise ValueError("This PDF could not be read. Try a text-based PDF or a .docx/.txt CV.") from error
+        return _extract_pdf_text(path)
     if extension == ".docx":
-        try:
-            with zipfile.ZipFile(path) as archive:
-                xml = archive.read("word/document.xml")
-            root = ElementTree.fromstring(xml)
-            paragraphs = []
-            for paragraph in root.iter():
-                if paragraph.tag.endswith("}p"):
-                    text = "".join(node.text or "" for node in paragraph.iter() if node.tag.endswith("}t"))
-                    if text.strip():
-                        paragraphs.append(text.strip())
-            return "\n".join(paragraphs)
-        except (KeyError, zipfile.BadZipFile, ElementTree.ParseError) as error:
-            raise ValueError("This .docx file could not be read.") from error
+        return _extract_docx_text(path)
     if extension in {".txt", ".md"}:
         return path.read_text(encoding="utf-8", errors="replace")
     raise ValueError("Use a PDF, DOCX, TXT, or Markdown CV.")
@@ -303,16 +634,15 @@ def raw_extract_text(path: Path) -> str:
 
 def looks_like_scan(path: Path, text: str) -> bool:
     """A PDF whose pages carry no text layer — a scan of a printed CV."""
-    return path.suffix.lower() == ".pdf" and len(re.findall(r"[A-Za-z]{2,}", text)) < MIN_USEFUL_WORDS
+    return path.suffix.lower() == ".pdf" and len(re.findall(r"[^\W\d_]{2,}", text)) < MIN_USEFUL_WORDS
 
 
-def cv_lines(text: str) -> list[str]:
-    # Whatever the extractor left behind, no line reaching a parser holds a zero-width space.
-    text = normalize_text(text)
-    return [re.sub(r"\s+", " ", line).strip() for line in text.splitlines() if line.strip() and not re.match(r"^(Page \| \d+|.+@.+)$", line.strip())]
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+LETTER = r"[^\W\d_]"
+NAME_WORD = re.compile(rf"{LETTER}(?:{LETTER}|[.'’\-])*")
 
-
-NAME_WORD = re.compile(r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ.'’\-]*")
+# Leading honorifics ("Dr. María José López", "Prof. François Müller", "Eng. Søren Østergaard").
+HONORIFIC_WORDS = {"dr", "prof", "eng", "ing", "mr", "mrs", "ms", "mx", "rev"}
 
 # Lowercase name particles ("Maria de la Cruz", "van der Berg") are still a person.
 NAME_PARTICLES = {"de", "del", "della", "der", "den", "van", "von", "bin", "ibn", "al", "el", "da", "di", "du", "dos", "das", "le", "la", "los", "mac", "mc", "ap", "af", "o"}
@@ -326,16 +656,16 @@ CREDENTIAL_WORDS = {"pem", "pmp", "mba", "msc", "m.sc", "bsc", "b.sc", "phd", "p
 # Field labels on a personal-data block must never be read as a name.
 CV_LABEL_WORDS = {"name", "names", "surname", "given", "first", "last", "middle", "address", "email",
                   "e-mail", "phone", "mobile", "nationality", "date", "place", "birth", "dob", "sex",
-                  "gender", "marital", "status", "contact", "tel", "fax", "website", "linkedin"}
+                  "gender", "marital", "status", "contact", "tel", "fax", "website", "linkedin", "github", "portfolio"}
 
 # Section headings and job titles must never be mistaken for a person's name.
 CV_SECTION_WORDS = {
-    "curriculum", "vitae", "resume", "cv", "profile", "summary", "objective", "experience",
+    "curriculum", "vitae", "resume", "résumé", "lebenslauf", "cv", "profile", "summary", "objective", "experience",
     "employment", "history", "education", "academic", "background", "skills", "skill",
     "qualifications", "languages", "language", "certifications", "certificates", "projects",
     "interests", "references", "contact", "details", "personal", "professional", "key",
     "other", "relevant", "about", "achievements", "awards", "publications", "training",
-    "courses", "volunteering",
+    "courses", "volunteering", "competencies", "competence", "expertise", "proficiencies",
 }
 
 CV_ROLE_WORDS = {
@@ -353,7 +683,9 @@ CV_ROLE_WORDS = {
     "editor", "photographer", "artist", "chef", "welder", "electrician", "plumber", "mechanic",
     "supervisor", "foreman", "fitter", "operator", "midwife", "physician", "surgeon", "dentist",
     "psychologist", "counselor", "counsellor", "social", "worker", "trainer", "instructor",
-    "coach", "freelance", "remote", "available", "open",
+    "coach", "freelance", "remote", "available", "open", "backend", "frontend", "fullstack",
+    "devops", "platform", "cloud", "security", "systems", "infrastructure",
+    "chemist", "economist", "statistician", "biologist", "physicist",
 }
 
 COUNTRY_WORDS = (
@@ -377,33 +709,178 @@ COUNTRY_WORDS = (
     "kazakhstan", "europe", "africa", "asia", "north america", "latin america",
 )
 
+CITY_WORDS = (
+    "madrid", "barcelona", "valencia", "seville", "sevilla", "bilbao", "málaga", "malaga", "zaragoza",
+    "berlin", "munich", "münchen", "frankfurt", "hamburg", "cologne", "köln", "stuttgart", "düsseldorf",
+    "erlangen", "bonn", "oberursel", "paris", "lyon", "marseille", "toulouse", "london", "manchester",
+    "edinburgh", "birmingham", "bristol", "cambridge", "oxford", "dublin", "amsterdam", "rotterdam",
+    "utrecht", "brussels", "zurich", "zürich", "geneva", "genève", "basel", "bern", "vienna", "wien",
+    "lisbon", "lisboa", "porto", "milan", "milano", "rome", "roma", "turin", "copenhagen", "københavn",
+    "aarhus", "odense", "stockholm", "gothenburg", "malmö", "oslo", "helsinki", "warsaw", "kraków",
+    "prague", "budapest", "bucharest", "athens", "lagos", "abuja", "kano", "ibadan", "port harcourt",
+    "kaduna", "zaria", "jos", "asaba", "accra", "kumasi", "nairobi", "mombasa", "kampala", "kigali",
+    "dar es salaam", "addis ababa", "johannesburg", "cape town", "durban", "pretoria", "cairo",
+    "alexandria", "casablanca", "rabat", "tunis", "dakar", "abidjan", "new york", "san francisco",
+    "los angeles", "chicago", "boston", "seattle", "austin", "washington", "atlanta", "denver",
+    "toronto", "vancouver", "montreal", "ottawa", "mexico city", "ciudad de méxico", "monterrey",
+    "guadalajara", "bogotá", "bogota", "medellín", "buenos aires", "santiago", "lima", "são paulo",
+    "sao paulo", "rio de janeiro", "montevideo", "sydney", "melbourne", "brisbane", "auckland",
+    "tokyo", "osaka", "seoul", "singapore", "hong kong", "taipei", "dubai", "abu dhabi", "doha",
+    "riyadh", "bengaluru", "bangalore", "mumbai", "delhi", "hyderabad", "pune", "chennai",
+)
+
+
+def _normalize_tab_line(line: str) -> str:
+    """Convert field-separating DOCX tabs into ` | `, keeping indentation and table tabs as spaces."""
+    if "\t" not in line:
+        return line
+    stripped = line.lstrip(" \t")
+    if not stripped:
+        return ""
+    # Bullet + tab ("•\tBuilt...") or "Label:\tValue" uses a tab for alignment, not column piping.
+    stripped = re.sub(r"^([•●○◦▪▫‣*·–—-])\t+", r"\1 ", stripped)
+    stripped = re.sub(r"^([^:\t|]{1,28}:)\t+", r"\1 ", stripped)
+    if "\t" not in stripped:
+        return stripped
+    tab_parts = [part.strip() for part in stripped.split("\t") if part.strip()]
+    if len(tab_parts) >= 2:
+        lower_tail = [part.lower().strip(".,;:()[]") for part in tab_parts[1:]]
+        if any(token in LANGUAGE_COLUMNS or token in LANGUAGE_LEVELS for token in lower_tail):
+            return "   ".join(tab_parts)
+        return " | ".join(tab_parts)
+    return " ".join(tab_parts)
+
+
+def normalize_cv_text(text: str) -> str:
+    """Clean Markdown formatting, bullets, tabs and tight `|` delimiters without losing evidence."""
+    raw = normalize_text(text)
+    cleaned_lines: list[str] = []
+    in_code_fence = False
+    for raw_line in raw.split("\n"):
+        trimmed = raw_line.strip()
+        if trimmed.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if not trimmed or re.fullmatch(r"(?:---+|\*\*\*+|___+)", trimmed):
+            cleaned_lines.append("")
+            continue
+        line = _normalize_tab_line(raw_line)
+        if not in_code_fence:
+            line = re.sub(r"^\s*#{1,6}\s+", "", line)
+            line = re.sub(r"^\s*(?:[*•●○◦▪▫‣]|-(?=\s))\s+", "• ", line)
+            line = re.sub(r"\[([^\[\]\n]+)\]\([^()\s]+\)", r"\1", line)
+            line = re.sub(r"\*\*([^\n*]+?)\*\*", r"\1", line)
+            line = re.sub(r"(?<![A-Za-z0-9])__([^\n_]+?)__(?![A-Za-z0-9])", r"\1", line)
+            line = re.sub(r"(?<!\*)\*([^\s*][^*\n]*?[^\s*]|[^\s*])\*(?!\*)", r"\1", line)
+            line = re.sub(r"(?<![\w@./-])_([^\s_][^_\n]*?[^\s_]|[^\s_])_(?![\w@./-])", r"\1", line)
+            line = re.sub(r"`([^`\n]+?)`", r"\1", line)
+        line = line.replace("│", "|")
+        if "|" in line:
+            line = re.sub(r"\s*\|\s*", " | ", line).strip()
+        line = re.sub(r"[ \t]+", " ", line).strip()
+        cleaned_lines.append(line)
+    # Collapse runs of multiple blank lines down to a single blank line.
+    collapsed: list[str] = []
+    for line in cleaned_lines:
+        if line == "" and (not collapsed or collapsed[-1] == ""):
+            continue
+        collapsed.append(line)
+    while collapsed and collapsed[-1] == "":
+        collapsed.pop()
+    return "\n".join(collapsed)
+
+
+def _is_standalone_email_or_page_line(line: str) -> bool:
+    if re.match(r"^Page(?:\s*\|\s*|\s+)\d+(?:\s*(?:of|/)\s*\d+)?$", line, flags=re.I):
+        return True
+    if "@" not in line or not EMAIL_RE.search(line):
+        return False
+    without_label = re.sub(r"^\s*(?:e-?mail(?:\s+address)?|mail)\s*[:|\-–]?\s*", "", line, flags=re.I)
+    remainder = EMAIL_RE.sub(" ", without_label)
+    remainder = re.sub(r"[\s,;:|·•()\[\]<>-]+", "", remainder)
+    return remainder == ""
+
+
+def cv_lines(text: str) -> list[str]:
+    # Normalise Markdown, tight pipes and zero-width characters while keeping role `@` and contact header lines.
+    normalized = normalize_cv_text(text)
+    return [line for line in normalized.splitlines() if line and not _is_standalone_email_or_page_line(line)]
+
+
+def _is_known_place_phrase(value: str) -> bool:
+    lowered = value.lower().strip(" .,;·|-")
+    if not lowered:
+        return False
+    return any(re.search(rf"(?<!{LETTER})" + re.escape(place) + rf"(?!{LETTER})", lowered) for place in COUNTRY_WORDS + CITY_WORDS)
+
+
+def _line_has_contact_tail(line: str) -> bool:
+    """True when a `|` / `·` header line carries email, phone, link, or location alongside a name."""
+    parts = [part.strip() for part in re.split(r"[|·•]", line) if part.strip()]
+    if len(parts) < 2 or DATE_PATTERN.search(line):
+        return False
+    tail = " | ".join(parts[1:])
+    if EMAIL_RE.search(tail) or "http" in tail.lower() or "linkedin.com" in tail.lower() or "github.com" in tail.lower():
+        return True
+    if extract_phone(tail):
+        return True
+    return any(_is_known_place_phrase(piece) for piece in parts[1:])
+
 
 def name_candidate(line: str) -> str:
     """Return the line when it reads like a person's name, otherwise an empty string."""
-    for piece in (line, re.split(r"[,;(]", line)[0]):
+    pieces = [line, re.split(r"[,;(]", line)[0]]
+    if _line_has_contact_tail(line):
+        first_cell = re.split(r"[|·•]", line)[0].strip()
+        pieces.append(first_cell)
+        pieces.append(re.split(r"[,;(]", first_cell)[0].strip())
+    all_section_keys = CV_SECTION_WORDS | {
+        heading_key(h)
+        for h in EXPERIENCE_HEADINGS + EDUCATION_HEADINGS + SECTION_BREAKS + SKILL_HEADINGS + LANGUAGE_HEADINGS
+    }
+    for piece in pieces:
         candidate = re.sub(r"[™®©]", "", piece)
         candidate = re.sub(r"\s+", " ", candidate).strip(" ,;:|•·-")
         if not candidate or not 4 <= len(candidate) <= 70:
             continue
         if any(char.isdigit() for char in candidate) or "http" in candidate.lower():
             continue
-        if any(char in candidate for char in ":|/\\()[]{}<>*&+=%$#"):
+        if any(char in candidate for char in ":|/\\()[]{}<>*&+=%$#@"):
             continue
         words = candidate.split()
-        # A trailing credential is a title, not part of the name ("Ricky Sambo Macharm PEM").
-        while len(words) > 2 and (words[-1].lower().strip(".'-") in CREDENTIAL_WORDS or (words[-1].isupper() and 2 <= len(words[-1]) <= 5)):
+        # Reject letter-spaced headings ("P R O F I L E", "C V", "S K I L L S").
+        if all(len(word.strip(".'-")) <= 1 for word in words):
+            continue
+        if sum(1 for word in words if len(word) == 1 and word.isalpha()) >= 2 and all(len(word) <= 2 for word in words):
+            continue
+        if heading_key(candidate) in all_section_keys:
+            continue
+        # Strip trailing credentials ("Ricky Sambo Macharm PEM"), while keeping leading honorifics ("Dr.").
+        lead_count = 0
+        while lead_count < len(words) and words[lead_count].lower().strip(".'-") in HONORIFIC_WORDS:
+            lead_count += 1
+        while len(words) - lead_count > 2 and (
+            words[-1].lower().strip(".'-") in CREDENTIAL_WORDS
+            or (words[-1].isupper() and 2 <= len(words[-1]) <= 5 and not all(w.isupper() for w in words[lead_count:-1]))
+        ):
             words = words[:-1]
+        # Also handle ALL-CAPS name with a known trailing credential ("PRIYA RAMAN MBA").
+        while len(words) - lead_count > 2 and words[-1].lower().strip(".'-") in CREDENTIAL_WORDS:
+            words = words[:-1]
+        core_words = words[lead_count:]
         candidate = " ".join(words)
-        if not 2 <= len(words) <= 5:
+        if not (2 <= len(core_words) <= 5 and len(words) <= 6):
             continue
         if not all(NAME_WORD.fullmatch(word) for word in words):
             continue
-        if any(not word[:1].isupper() and word.lower() not in NAME_PARTICLES for word in words):
+        if any(not word[:1].isupper() and word.lower().strip(".'-") not in NAME_PARTICLES for word in core_words):
             continue
-        if sum(1 for word in words if word[:1].isupper()) < 2:
+        if sum(1 for word in core_words if word[:1].isupper()) < 2:
             continue
-        lowered = {word.lower().strip(".'-") for word in words}
-        if lowered & CV_SECTION_WORDS or lowered & CV_ROLE_WORDS or lowered & CV_LABEL_WORDS:
+        lowered_core = {word.lower().strip(".'-") for word in core_words}
+        if lowered_core & CV_SECTION_WORDS or lowered_core & CV_ROLE_WORDS or lowered_core & CV_LABEL_WORDS:
+            continue
+        if ORG_WORDS.search(candidate) or _is_known_place_phrase(candidate):
             continue
         return candidate
     return ""
@@ -412,35 +889,81 @@ def name_candidate(line: str) -> str:
 def parsed_name(lines: list[str]) -> str:
     # 1. An explicit label: "Name: Jane Doe". Anything after a comma is a title, not the name.
     for line in lines[:30]:
-        candidate = re.sub(r"^.*?\bName\b\s*[:\-–]?\s*", "", line, flags=re.I).strip()
-        if candidate == line:
+        labelled = re.match(r"^\s*(?:full\s+name|candidate\s+name|name)\b\s*[:|\-–]\s*(.+)$", line, flags=re.I)
+        if not labelled:
+            # Also handle "Personal Data ... Name: Jane Doe" where Name is followed by ':' or whitespace.
+            if not re.match(r"^\s*name\b", line, flags=re.I):
+                continue
+            candidate_raw = re.sub(r"^\s*name\b\s*[:|\-–]?\s*", "", line, flags=re.I).strip()
+        else:
+            candidate_raw = labelled.group(1).strip()
+        if not candidate_raw or candidate_raw == line:
             continue
-        candidate = re.split(r"[,;(]", candidate)[0].strip(" .'-")
-        words = candidate.split()
-        while len(words) > 2 and (words[-1].lower().strip(".'-") in CREDENTIAL_WORDS or (words[-1].isupper() and 2 <= len(words[-1]) <= 5)):
+        candidate_raw = re.split(r"[,;(]", candidate_raw)[0].strip(" .'-")
+        words = candidate_raw.split()
+        lead_count = 0
+        while lead_count < len(words) and words[lead_count].lower().strip(".'-") in HONORIFIC_WORDS:
+            lead_count += 1
+        while len(words) - lead_count > 2 and (words[-1].lower().strip(".'-") in CREDENTIAL_WORDS or (words[-1].isupper() and 2 <= len(words[-1]) <= 5)):
             words = words[:-1]
         candidate = " ".join(words)
-        if re.fullmatch(r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ .'\-]{2,69}", candidate):
+        if re.fullmatch(rf"{LETTER}(?:{LETTER}|[ .'\-]){{2,69}}", candidate):
             return candidate
-    # 2. A "Curriculum Vitae" heading with the name underneath it.
+    # 2. A "CV" / "Resume" / "Curriculum Vitae" heading with the name underneath it.
+    doc_titles = {"curriculum", "vitae", "curriculum vitae", "cv", "resume", "résumé", "lebenslauf"}
     for index, line in enumerate(lines[:15]):
-        if line.lower().strip(" :") in {"curriculum", "vitae", "curriculum vitae"} and index + 1 < len(lines):
-            candidate = name_candidate(lines[index + 1])
-            if candidate:
-                return candidate
-    # 3. The common case: the name is simply the first line. Score candidates instead of
-    #    trusting the first match, so a job title on line one is not read as a person.
+        if line.lower().strip(" :#-") in doc_titles and index + 1 < len(lines):
+            for offset in (1, 2):
+                if index + offset < len(lines):
+                    candidate = name_candidate(lines[index + offset])
+                    if candidate:
+                        return candidate
+    # 3. The common case: the name sits near the top. Score candidates instead of trusting the first match.
     best, best_score = "", 0
-    for index, line in enumerate(lines[:10]):
+    for index, line in enumerate(lines[:12]):
         candidate = name_candidate(line)
         if not candidate:
             continue
+        words = candidate.split()
+        core_count = sum(1 for word in words if word.lower().strip(".'-") not in HONORIFIC_WORDS)
         score = 3 if index == 0 else (2 if index <= 2 else 1)
         score += 1 if candidate.isupper() else 0
-        score += 1 if len(candidate.split()) == 2 else 0
+        score += 1 if 2 <= core_count <= 4 else 0
         if score > best_score:
             best, best_score = candidate, score
-    return best if best_score >= 3 else ""
+    if best_score >= 3:
+        return best
+    # 4. Left-sidebar two-column fallback: when the left sidebar held Contact/Skills/Languages,
+    #    the candidate's name sits at the top of the main column right before a headline or Experience.
+    non_name_headings = {
+        heading_key(h)
+        for h in SKILL_HEADINGS + LANGUAGE_HEADINGS + EXPERIENCE_HEADINGS + EDUCATION_HEADINGS
+        + ("certifications", "certificates", "projects", "publications", "references", "referees", "interests", "hobbies", "awards")
+    }
+    opener_headings = {heading_key(h) for h in EXPERIENCE_HEADINGS + ("profile", "summary", "professional summary", "about")}
+    in_section = False
+    for index, line in enumerate(lines[:45]):
+        key = heading_key(clean_cv_line(line))
+        if key in non_name_headings:
+            if key in {heading_key(h) for h in EXPERIENCE_HEADINGS + EDUCATION_HEADINGS}:
+                break
+            in_section = True
+            continue
+        if key in {"contact", "personaldata", "personaldetails"}:
+            in_section = False
+            continue
+        candidate = name_candidate(line)
+        if not candidate:
+            continue
+        if not in_section:
+            return candidate
+        if index + 1 < len(lines):
+            next_line = lines[index + 1]
+            next_key = heading_key(clean_cv_line(next_line))
+            next_words = {w.lower().strip(".,;:|") for w in next_line.split()}
+            if next_key in opener_headings or (next_words & CV_ROLE_WORDS) or EMAIL_RE.search(next_line):
+                return candidate
+    return ""
 
 
 def clean_location(line: str) -> str:
@@ -470,14 +993,15 @@ def parsed_location(lines: list[str]) -> str:
             value = ", ".join(pieces[-2:])
         return value
     for line in lines[:25]:
-        if len(line) > 160:
+        if len(line) > 160 or DATE_PATTERN.search(line):
             continue
         for piece in re.split(r"[|·•]", line):
             value = re.sub(r"^[A-Za-z][A-Za-z #/()'-]{1,26}:\s*", "", clean_location(piece))
-            if not 3 <= len(value) <= 60 or "@" in value or any(char.isdigit() for char in value):
+            if not 3 <= len(value) <= 60 or "@" in value or any(char.isdigit() for char in value) or "http" in value.lower():
                 continue
-            lowered = value.lower()
-            if any(re.search(r"(?<![a-z])" + re.escape(country) + r"(?![a-z])", lowered) for country in COUNTRY_WORDS):
+            if {w.lower().strip(".,") for w in value.split()} & (CV_ROLE_WORDS | CV_SECTION_WORDS):
+                continue
+            if _is_known_place_phrase(value):
                 return value
     for line in lines[:15]:
         head, separator, tail = line.partition(",")
@@ -506,10 +1030,11 @@ EDUCATION_HEADINGS = (
 )
 LANGUAGE_HEADINGS = ("languages", "language skills", "language proficiency", "spoken languages")
 SECTION_BREAKS = (
+    *EXPERIENCE_HEADINGS,
     "academic background", "acad. background", "education", "education and training", "education & certifications", "languages",
-    "language skills", "language proficiency", "certifications", "certificates", "publications",
+    "language skills", "language proficiency", "spoken languages", "certifications", "certificates", "publications",
     "projects", "interests", "hobbies", "references", "core competencies", "core competence", "skills",
-    "key skills", "key qualifications", "profile", "summary", "awards", "training", "courses",
+    "key skills", "technical skills", "key qualifications", "profile", "summary", "awards", "training", "courses",
     "volunteering", "additional information", "additional training", "affiliations",
     "additional training, experience and affiliations", "computer/internet proficiency",
     "computer skills", "computer proficiency", "personal data", "personal details", "contact",
@@ -527,12 +1052,34 @@ DISTINCTIVE_HEADINGS = {
 # Bullets come in many glyphs: Word and PDF exports use ●, ▪, ‣ as often as •.
 BULLET_RE = re.compile(r"^(?:[•●○◦▪▫‣·*·–—]|o\s|-)\s*(.+)$")
 
-# "2007 – Present", "2007-Date", "2007 to date", "01/2019 – 06/2021".
+# Month names (English + common Spanish/French/German abbreviations) paired with a 4-digit year.
+_MONTH_TOKEN = (
+    r"(?:Jan(?:uary|v)?|Feb(?:ruary|rero)?|Févr(?:ier)?|Mar(?:ch|zo|s)?|Mär(?:z)?|"
+    r"Apr(?:il)?|Abr(?:il)?|Avr(?:il)?|May(?:o)?|Mai|Jun(?:e|io)?|Juin|"
+    r"Jul(?:y|io)?|Juil(?:let)?|Aug(?:ust)?|Ago(?:sto)?|Août|"
+    r"Sep(?:t(?:ember)?|tiembre)?|Oct(?:ober|ubre)?|Okt(?:ober)?|"
+    r"Nov(?:ember|iembre)?|Dec(?:ember)?|Dic(?:iembre)?|Déc(?:embre)?|Ene(?:ro)?)"
+)
+_DATE_ENDPOINT = rf"(?:\b{_MONTH_TOKEN}\.?\s+(?:19|20)\d{{2}}\b|(?:0?[1-9]|1[0-2])[/.-](?:19|20)\d{{2}}\b|\b(?:19|20)\d{{2}}\b)"
 DATE_RANGE = (
-    r"(?:(?:0?[1-9]|1[0-2])[/.-]\d{4}|\d{4})\s*(?:[–—-]|\bto\b)\s*"
-    r"(?:(?:0?[1-9]|1[0-2])[/.-]\d{4}|\d{4}|date|till date|to date|present|now|current)"
+    rf"{_DATE_ENDPOINT}\s*(?:[–—−-]|\bto\b)\s*"
+    rf"(?:{_DATE_ENDPOINT}|\b(?:till\s+date|to\s+date|present|current|now|date|actualidad|heute)\b)"
 )
 DATE_PATTERN = re.compile(DATE_RANGE, re.I)
+
+ORG_WORDS = re.compile(
+    r"\b(?:GmbH|AG|Ltd|Limited|Inc|LLC|PLC|S\.L\.|S\.A\.|B\.V\.|ApS|A/S|SAS|SARL|"
+    r"University|Universidad|Universit[äa]t|Université|College|Institute|Instituto|Polytechnic|"
+    r"Foundation|Group|Bank|Ministry|Authority|Company|Corp|Corporation|Agency|Department|Trust|Labs|Laboratories|Hospital)\b",
+    re.I,
+)
+ROLE_WORDS = re.compile(
+    r"^(?:Senior|Head|Chief|Lead|Principal|Staff|Junior|Deputy|Assistant|Associate|Research|Researcher|"
+    r"Manager|Director|Coordinator|Advisor|Engineer|Scientist|Analyst|Developer|Architect|Consultant|"
+    r"Specialist|Officer|Teacher|Lecturer|Professor|Intern|Trainee|Project|Programme|Program|Operations|"
+    r"Software|Backend|Frontend|Full[- ]?Stack|Data|Machine|Quantitative|Product|Designer)\b",
+    re.I,
+)
 
 
 def heading_remainder(line: str, wanted: set[str]) -> str | None:
@@ -602,41 +1149,90 @@ def strip_work_mode(value: str) -> str:
     return cleaned
 
 
+def _split_role_and_org_segment(segment: str) -> tuple[str, str]:
+    """Split a single segment on ` @ `, em/en-dash, ` - ` or `: ` when present."""
+    if not EMAIL_RE.search(segment) and re.search(r"\s+@\s*|\s*@\s+", segment):
+        left, right = re.split(r"\s+@\s*|\s*@\s+", segment, maxsplit=1)
+        return clean_cv_line(left), clean_cv_line(right)
+    parts = re.split(r"\s*[—–]\s*|\s+-\s+|:\s+", segment, maxsplit=1)
+    return clean_cv_line(parts[0]), clean_cv_line(parts[1]) if len(parts) > 1 else ""
+
+
 def split_role_header(header: str, date_pattern: re.Pattern) -> tuple[str, str, str]:
-    """Split "Title — Organisation, City (2022 – Present)" into title, organisation and location."""
+    """Split "Title — Organisation, City (2022 – Present)" or "Title | Org | Dates | City"."""
     text = strip_work_mode(re.sub(r"\(\s*\)|\[\s*\]", " ", date_pattern.sub(" ", header)))
     # Date-led entries often write "2017-Date: Employer — Role". Removing the date must
     # also remove its separator, otherwise the empty text before ':' becomes the title.
     text = re.sub(r"^\s*[:|·–—-]+\s*", "", text)
     organisation = location = ""
+
+    if "|" in text:
+        pipe_parts = [strip_work_mode(clean_cv_line(part)) for part in text.split("|")]
+        pipe_parts = [part for part in pipe_parts if part]
+        if len(pipe_parts) >= 3:
+            title, inline_org = _split_role_and_org_segment(pipe_parts[0])
+            if inline_org:
+                organisation = inline_org
+                location = ", ".join(pipe_parts[1:])
+            else:
+                organisation = pipe_parts[1]
+                location = ", ".join(pipe_parts[2:])
+            return strip_work_mode(title), clean_cv_line(organisation), strip_work_mode(location)
+        if len(pipe_parts) == 2:
+            left_title, left_org = _split_role_and_org_segment(pipe_parts[0])
+            if left_org:
+                return strip_work_mode(left_title), clean_cv_line(left_org), strip_work_mode(pipe_parts[1])
+            title = pipe_parts[0]
+            organisation, location = split_trailing_place(pipe_parts[1])
+            return strip_work_mode(title), organisation, strip_work_mode(location)
+        text = pipe_parts[0] if pipe_parts else ""
+
     # A bracket that is not a date carries the organisation: "Title (Organisation, City)" —
-    # but only when no separator ("|", "—", ":") already split title from organisation.
+    # but only when no separator ("|", "—", ":", "@") already split title from organisation.
     inside = re.search(r"\(([^()]*)\)", text)
-    separator = re.search(r"[|—–]|\s-\s|:\s", text)
+    separator = re.search(r"[|—–]|\s-\s|:\s|\s@\s", text)
     if inside and inside.group(1).strip() and (separator is None or separator.start() > inside.start()):
         title = clean_cv_line(text[:inside.start()])
         organisation = clean_cv_line(inside.group(1))
         trailing = clean_cv_line(text[inside.end():])
         if trailing:
             organisation = clean_cv_line(f"{organisation} {trailing}")
+        organisation, location = split_trailing_place(organisation)
     else:
         text = re.sub(r"\(\s*\)|\[\s*\]", " ", text)   # the brackets a removed date left behind
         text = re.sub(r"\)\s*\S+$", "", text)          # text glued after the closing bracket
         text = re.sub(r"[()\[\]]", " ", text)
         text = re.sub(r"\s+", " ", text).strip(" -–—·|,.;")
-        parts = re.split(r"\s*[|—–]\s*|\s+-\s+|:\s+", text, maxsplit=1)
-        title = clean_cv_line(parts[0])
-        organisation = clean_cv_line(parts[1]) if len(parts) > 1 else ""
-    organisation, location = split_trailing_place(organisation)
+        title, organisation = _split_role_and_org_segment(text)
+        # Handle "Role, Employer (Dates) — City" where the dash only separated a bare city.
+        if organisation and "," in title and "," not in organisation and len(organisation.split()) <= 2 and looks_like_place(organisation):
+            comma_parts = [part.strip() for part in title.split(",") if part.strip()]
+            if len(comma_parts) == 2 and (ROLE_WORDS.search(comma_parts[0]) or {w.lower() for w in comma_parts[0].split()} & CV_ROLE_WORDS):
+                location = organisation
+                title, organisation = comma_parts[0], comma_parts[1]
+            else:
+                organisation, location = split_trailing_place(organisation)
+        elif not organisation and "," in title:
+            # Handle "2017–now  Chief Chemist, Sahel Labs, Abuja" when comma-separated.
+            comma_parts = [part.strip() for part in title.split(",") if part.strip()]
+            if len(comma_parts) >= 3 and (ROLE_WORDS.search(comma_parts[0]) or {w.lower() for w in comma_parts[0].split()} & CV_ROLE_WORDS) and _is_known_place_phrase(comma_parts[-1]):
+                title = comma_parts[0]
+                organisation = ", ".join(comma_parts[1:-1])
+                location = comma_parts[-1]
+            elif len(comma_parts) == 2 and ROLE_WORDS.search(comma_parts[0]) and ORG_WORDS.search(comma_parts[1]):
+                title, organisation = comma_parts[0], comma_parts[1]
+        else:
+            organisation, location = split_trailing_place(organisation)
     return strip_work_mode(title), organisation, strip_work_mode(location)
 
 
 # A frequent Nigerian and international-CV convention is: "Dates: Employer, place — Role".
 # Swap only when the right-hand side clearly starts like a role and the left can safely be
-# split into an employer plus place. Ordinary "Role — Employer" headers remain untouched.
+# split into an employer plus place (or explicitly carries an organisation legal suffix).
 EMPLOYER_FIRST_ROLE = re.compile(
     r"^(?:assistant|associate|campus|chief|coordinator|data|director|electrical|engineer|head|"
-    r"lead|manager|officer|principal|project|programme|program|senior|specialist)\b",
+    r"lead|manager|officer|principal|project|programme|program|research|researcher|scientist|"
+    r"analyst|developer|architect|consultant|senior|junior|staff|specialist)\b",
     re.I,
 )
 ROLE_CONTINUATION = re.compile(
@@ -647,23 +1243,34 @@ ROLE_CONTINUATION = re.compile(
 
 
 def correct_employer_first_header(title: str, organisation: str, location: str) -> tuple[str, str, str]:
-    if not title or not organisation or EMPLOYER_FIRST_ROLE.search(title) or not EMPLOYER_FIRST_ROLE.search(organisation):
+    title_is_role = bool(EMPLOYER_FIRST_ROLE.search(title)) and not bool(ORG_WORDS.search(title))
+    if not title or not organisation or title_is_role or not EMPLOYER_FIRST_ROLE.search(organisation):
         return title, organisation, location
     employer, inferred_location = split_trailing_place(title)
-    if not inferred_location:
-        return title, organisation, location
-    return organisation, employer, location or inferred_location
+    if inferred_location:
+        return organisation, employer, location or inferred_location
+    if ORG_WORDS.search(title):
+        return organisation, title, location
+    return title, organisation, location
 
 
 def looks_like_place(line: str) -> bool:
-    value = clean_cv_line(line)
-    if not 3 <= len(value) <= 40 or any(char.isdigit() for char in value):
+    value = strip_work_mode(clean_cv_line(line))
+    if not 3 <= len(value) <= 45 or any(char.isdigit() for char in value) or "@" in value:
         return False
-    lowered = value.lower()
-    return any(re.search(r"(?<![a-z])" + re.escape(country) + r"(?![a-z])", lowered) for country in COUNTRY_WORDS)
+    if ORG_WORDS.search(value) or "|" in line or "—" in line or "–" in line:
+        return False
+    words = {w.lower().strip(".,;:") for w in value.split()}
+    if words & CV_ROLE_WORDS or words & CV_SECTION_WORDS or len(value.split()) > 4:
+        return False
+    return _is_known_place_phrase(value)
 
 
-INSTITUTION_RE = re.compile(r"\b(?:Universit\w*|Institute|College|Polytechnic|School|Academy|Seminary|Faculty|Campus)\b", re.I)
+INSTITUTION_RE = re.compile(
+    r"\b(?:Universit\w*|Universidad\w*|Universit[äa]t\w*|Université\w*|Institute|Instituto|"
+    r"College|Polytechnic|Politécnica|School|Escuela|Academy|Hochschule|TU|ETH|EPFL|Seminary|Faculty|Campus)\b",
+    re.I,
+)
 
 
 def institution_below(section: list[str], start: int) -> tuple[str, str]:
@@ -691,12 +1298,49 @@ def absorb_bleed(rows: list[str]) -> list[str]:
         if lead and merged:
             tail = lead.group(2)
             previous = clean_cv_line(merged[-1])
-            if tail[:1].islower() or previous[-1:] in {",", "(", "-", "–", "—", ";", ":"}:
+            if tail[:1].islower() or previous[-1:] in {",", "(", "-", "–", "—", ":"}:
                 merged[-1] = clean_cv_line(f"{merged[-1]} {tail}")
                 merged.append(lead.group(1))
                 continue
         merged.append(line)
     return merged
+
+
+def _date_line_meta_location(line: str, date_pattern: re.Pattern) -> tuple[bool, str]:
+    """Check whether a dated line holds only dates (+ optional location/work-mode) and no role/employer."""
+    without_dates = re.sub(r"\(\s*\)|\[\s*\]", " ", date_pattern.sub(" ", line))
+    cleaned = strip_work_mode(clean_cv_line(without_dates)).strip(" ,;:|·•–—-")
+    if not cleaned:
+        return True, ""
+    if looks_like_place(cleaned):
+        return True, cleaned
+    return False, ""
+
+
+def _is_pre_date_header_line(chunk: list[str], index: int, date_pattern: re.Pattern) -> bool:
+    """True when `chunk[index]` is a role/employer header line rather than a bullet or wrapped bullet tail."""
+    raw = chunk[index].strip()
+    cleaned = clean_cv_line(raw)
+    if not cleaned or len(cleaned) > 120 or BULLET_RE.match(raw) or date_pattern.search(raw):
+        return False
+    if not cleaned[:1].isupper() or cleaned.endswith(("!", "?")):
+        return False
+    has_header_sep = bool(re.search(r"[|—–]|\s@\s", cleaned))
+    ends_abbrev = bool(re.search(r"(?:\b[A-Z]\.|Inc\.|Ltd\.|Corp\.|Co\.|LLC\.|PLC\.)$", cleaned, re.I))
+    if cleaned.endswith(".") and not has_header_sep and not ends_abbrev:
+        return False
+    # Make sure it is not a wrapped continuation of an unfinished bullet right above it.
+    if index > 0 and BULLET_RE.match(chunk[index - 1].strip()):
+        prev_bullet = clean_cv_line(chunk[index - 1])
+        has_header_structure = bool(
+            re.search(r"[|—–]|\s@\s|\s-\s", cleaned)
+            or ORG_WORDS.search(cleaned)
+            or ROLE_WORDS.search(cleaned)
+            or ({w.lower().strip(".,;:") for w in cleaned.split()} & CV_ROLE_WORDS)
+        )
+        if not prev_bullet.endswith((".", ";", "!")) and not has_header_structure:
+            return False
+    return True
 
 
 def parse_work_experience(lines: list[str]) -> list[dict]:
@@ -708,7 +1352,8 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
         # The heading shared its line with the first role's title.
         lines = list(lines)
         lines[start] = remainder
-    end = section_index(lines, SECTION_BREAKS, start + 1) or len(lines)
+    non_exp_breaks = tuple(h for h in SECTION_BREAKS if heading_key(h) not in {heading_key(e) for e in EXPERIENCE_HEADINGS})
+    end = section_index(lines, non_exp_breaks, start + 1) or len(lines)
     chunk = absorb_bleed(lines[start + 1:end])
     date_pattern = DATE_PATTERN
     boundaries = [index for index, line in enumerate(chunk) if date_pattern.search(line)]
@@ -741,6 +1386,40 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
     lead_raw = remainder
     lead_title, lead_org, lead_location = split_role_header(lead_raw.strip(" |·-"), date_pattern)
     consumed: set[int] = set()
+
+    # Pre-claim header lines sitting immediately above date-only / date+location lines
+    # ("Role — Employer" on line N, "Jan 2020 – Mar 2023 | Madrid" on line N+1) so Role N's
+    # bullet collector never swallows or steals Role N+1's header.
+    pre_headers: dict[int, list[int]] = {}
+    claimed_lines: set[int] = set()
+    for pos, boundary in enumerate(boundaries):
+        if pos == 0 and lead_title:
+            continue
+        is_meta_only, _ = _date_line_meta_location(chunk[boundary], date_pattern)
+        if not is_meta_only:
+            continue
+        lower_bound = (boundaries[pos - 1] + 1) if pos > 0 else 0
+        header_idxs: list[int] = []
+        candidate_idx = boundary - 1
+        while candidate_idx >= lower_bound and len(header_idxs) < 2 and candidate_idx not in claimed_lines:
+            if _is_pre_date_header_line(chunk, candidate_idx, date_pattern):
+                header_idxs.append(candidate_idx)
+                candidate_idx -= 1
+            else:
+                break
+        if header_idxs:
+            header_idxs.reverse()
+            pre_headers[boundary] = header_idxs
+            claimed_lines.update(header_idxs)
+
+    def segment_end_for(position_idx: int) -> int:
+        if position_idx + 1 >= len(boundaries):
+            return len(chunk)
+        next_b = boundaries[position_idx + 1]
+        if next_b in pre_headers:
+            return pre_headers[next_b][0]
+        return next_b
+
     if lead_title:
         first_line = clean_cv_line(chunk[0]) if chunk else ""
         if not lead_org and first_line and not BULLET_RE.match(chunk[0].strip()) and not date_pattern.fullmatch(first_line):
@@ -750,7 +1429,7 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
                 lead_org, lead_location = split_trailing_place(first_line)
         if boundaries:
             first_date = date_pattern.search(chunk[boundaries[0]])
-            first_end = boundaries[1] if len(boundaries) > 1 else len(chunk)
+            first_end = segment_end_for(0)
             lead_dates = first_date.group(0)[:80] if first_date else ""
             lead_bullets = collect_bullets(chunk[boundaries[0] + 1:first_end])
             consumed.add(boundaries[0])
@@ -767,12 +1446,37 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
     for position, begin in enumerate(boundaries):
         if begin in consumed:
             continue
-        finish = boundaries[position + 1] if position + 1 < len(boundaries) else len(chunk)
+        finish = segment_end_for(position)
         segment = chunk[begin:finish]
         date_match = date_pattern.search(segment[0])
         if not date_match:
             continue
-        # A date-only line means the title sits further down, as in a left-column layout.
+
+        if begin in pre_headers:
+            pre_lines = [chunk[idx] for idx in pre_headers[begin]]
+            _, meta_location = _date_line_meta_location(segment[0], date_pattern)
+            if len(pre_lines) == 2 and not re.search(r"[|—–]|\s@\s", pre_lines[0]) and not re.search(r"[|—–]|\s@\s", pre_lines[1]):
+                joined_pre = f"{clean_cv_line(pre_lines[0])} | {clean_cv_line(pre_lines[1])}"
+            else:
+                joined_pre = clean_cv_line(" ".join(pre_lines))
+            title, organisation, location = split_role_header(joined_pre, date_pattern)
+            title, organisation, location = correct_employer_first_header(title, organisation, location)
+            location = location or meta_location
+            following = segment[1:]
+            if following and looks_like_place(following[0]):
+                place = clean_cv_line(following[0])
+                location = location or place
+                following = following[1:]
+            elif following and not BULLET_RE.match(following[0].strip()) and not date_pattern.search(following[0]) and strip_work_mode(following[0]) and not organisation:
+                organisation, extra_location = split_trailing_place(strip_work_mode(following[0]))
+                location = location or extra_location
+                following = following[1:]
+            bullets = collect_bullets(following)
+            if title and (organisation or bullets):
+                records.append({"title": title[:160], "subtitle": organisation[:160], "dates": date_match.group(0)[:80], "location": location[:80], "bullets": bullets[:7]})
+            continue
+
+        # A date-only line with no pre-date header means the title sits further down, as in a left-column layout.
         header_index = 0
         bordered_header = False
         if date_pattern.fullmatch(clean_cv_line(segment[0]).strip()):
@@ -802,7 +1506,14 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
             if not following_line:
                 break
             previous_raw = segment[cursor - 1].strip()
-            wraps = following_line[:1].islower() or bool(re.search(r"[|│&,–—/]\s*$|\b(?:and|of|the|in|for|with|to|by|at)\s*$", previous_raw, re.I))
+            previous_no_date = date_pattern.sub(" ", previous_raw).strip(" ·|,-")
+            unclosed_paren = " ".join(header_lines).count("(") > " ".join(header_lines).count(")") and ")" in segment[cursor]
+            wraps = (
+                unclosed_paren
+                or following_line[:1].islower()
+                or bool(re.search(r"[|│&,–—/]\s*$|\b(?:and|of|the|in|for|with|to|by|at)\s*$", previous_raw, re.I))
+                or bool(re.search(r"[|│&,–—/]\s*$|\b(?:and|of|the|in|for|with|to|by|at)\s*$", previous_no_date, re.I))
+            )
             # In "Dates: Employer — Principal Electrical" / "Engineer", the role's
             # final word sits alone on the next line. Keep that compact role-word line
             # with the header, rather than feeding it to the bullet reader.
@@ -823,10 +1534,9 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
             cursor += 1
         title, organisation, location = split_role_header(clean_cv_line(" ".join(header_lines)), date_pattern)
         title, organisation, location = correct_employer_first_header(title, organisation, location)
-        if header_index == 0 and (not title or not organisation) and begin > 0:
-            previous = chunk[begin - 1]
-            if not date_pattern.search(previous) and not BULLET_RE.match(previous.strip()) and len(clean_cv_line(previous)) <= 120:
-                previous_title, previous_org, previous_location = split_role_header(previous, date_pattern)
+        if header_index == 0 and (not title or not organisation) and begin > 0 and (begin - 1) not in claimed_lines:
+            if _is_pre_date_header_line(chunk, begin - 1, date_pattern):
+                previous_title, previous_org, previous_location = split_role_header(chunk[begin - 1], date_pattern)
                 title = title or previous_title
                 organisation = organisation or previous_org
                 location = location or previous_location
@@ -837,9 +1547,11 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
                 location = place
             elif place.lower() not in location.lower():
                 location = f"{location}, {place}"   # "Vom" on one line, "Nigeria" on the next
+            following = following[1:]
         elif following and not BULLET_RE.match(following[0].strip()) and not date_pattern.search(following[0]) and strip_work_mode(following[0]) and not organisation:
             organisation, extra_location = split_trailing_place(clean_cv_line(" ".join(filter(None, [organisation, strip_work_mode(following[0])]))))
             location = location or extra_location
+            following = following[1:]
         bullets = collect_bullets(following)
         orphans = collect_bullets(segment[1:header_index])
         if orphans and records:
@@ -855,18 +1567,25 @@ def parse_education(lines: list[str]) -> list[dict]:
     if not found:
         return []
     start, remainder = found
-    end = section_index(lines, SECTION_BREAKS + EXPERIENCE_HEADINGS, start + 1) or len(lines)
+    non_edu_breaks = tuple(h for h in SECTION_BREAKS if heading_key(h) not in {heading_key(e) for e in EDUCATION_HEADINGS})
+    end = section_index(lines, non_edu_breaks, start + 1) or len(lines)
     section = ([remainder] if remainder else []) + lines[start + 1:end]
     records: list[dict] = []
-    degree_pattern = re.compile(r"\b(?:MBA|M\.Sc|MSc|MA|MEng|B\.Sc|BSc|BEng|B\.Eng|BA|Bachelor|Master|PhD|Ph\.D|Doctorate|Certificate|Diploma|HND|OND|PGD)\b", re.I)
+    degree_pattern = re.compile(
+        r"\b(?:MBA|M\.?S\.?c\.?|MA|M\.?Eng\.?|B\.?S\.?c\.?|B\.?Eng\.?|BA|Bachelor|Master|Máster|"
+        r"Grado|Licenciatura|Ingenier[íi]a|PhD|Ph\.D\.?|Doctorate|Doctorado|Dipl\.?-Ing\.?|Certificate|Diploma|HND|OND|PGD)\b",
+        re.I,
+    )
     junk_pattern = re.compile(r"\b(?:Thesis|Dissertation|Graduated|Grade|Grades|Result|Results|Modules|Distance|Award|Awards|Ref|Ref\.|Project|Projects)\b.*$", re.I)
     for index, line in enumerate(section):
         if not degree_pattern.search(line):
             continue
+        date_hit = DATE_PATTERN.search(line)
         years = re.findall(r"\b(?:19|20)\d{2}\b", line)
         if (not years or re.search(r"[–-]\s*$|\(\s*$", clean_cv_line(line))) and index + 1 < len(section):
             years += re.findall(r"\b(?:19|20)\d{2}\b", section[index + 1])
-        detail = re.sub(r"\(([^()]*)\)\s*", lambda match: " " if re.search(r"\d{4}", match.group(1)) else match.group(0), line)
+        detail = DATE_PATTERN.sub(" ", line)
+        detail = re.sub(r"\(([^()]*)\)\s*", lambda match: " " if re.search(r"\d{4}", match.group(1)) else match.group(0), detail)
         degree = degree_pattern.search(detail)
         # A wrapped line carries the tail of the entry above ("…portfolios.BEng …"); a degree
         # that simply starts this entry's name ("Senior Secondary Certificate …") does not.
@@ -876,24 +1595,41 @@ def parse_education(lines: list[str]) -> list[dict]:
         detail = re.sub(r"[()\[\]]", " ", detail)
         detail = re.sub(r"\s*[–-]\s*$", "", detail)
         detail = junk_pattern.sub("", detail)
-        parts = re.split(r"\s*[|—–]\s*|\s+-\s+", clean_cv_line(detail), maxsplit=1)
-        title = clean_cv_line(parts[0])
+        school = location = ""
+        if "|" in detail:
+            segs = [clean_cv_line(seg) for seg in detail.split("|") if clean_cv_line(seg)]
+            title = segs[0] if segs else ""
+            if len(segs) >= 3:
+                school = segs[1]
+                location = ", ".join(segs[2:])
+            elif len(segs) == 2:
+                school, location = split_trailing_place(segs[1])
+        else:
+            parts = re.split(r"\s*[|—–]\s*|\s+-\s+", clean_cv_line(detail), maxsplit=1)
+            title = clean_cv_line(parts[0])
+            school, location = split_trailing_place(parts[1]) if len(parts) > 1 else ("", "")
+            if not school and "," in title:
+                comma_parts = [p.strip() for p in title.split(",") if p.strip()]
+                if len(comma_parts) >= 2 and INSTITUTION_RE.search(comma_parts[1]):
+                    title = comma_parts[0]
+                    school, location = split_trailing_place(", ".join(comma_parts[1:]))
         if title.endswith(".") and "." not in title[:-1]:
             title = title[:-1]   # "MBA." -> "MBA", but leave "B.Sc." alone
-        school, location = split_trailing_place(parts[1]) if len(parts) > 1 else ("", "")
         if not school:
             # The qualification and the school are usually on separate lines.
             school, location = institution_below(section, index + 1)
+        dates_str = date_hit.group(0) if date_hit else (f"{years[0]} – {years[-1]}" if len(years) > 1 else (years[0] if years else ""))
         if title:
-            records.append({"title": title[:160], "subtitle": school[:160], "dates": f"{years[0]} – {years[-1]}" if len(years) > 1 else (years[0] if years else ""), "location": location[:80], "bullets": []})
+            records.append({"title": title[:160], "subtitle": school[:160], "dates": dates_str[:80], "location": location[:80], "bullets": []})
     return records[:5]
 
 
 LANGUAGE_COLUMNS = {"language", "languages", "written", "spoken", "reading", "listening", "speaking",
                     "level", "proficiency", "fluency", "score", "skill", "skills"}
-LANGUAGE_LEVELS = ("mother tongue", "above average", "bilingual", "conversational", "native", "fluent",
-                   "fluency", "proficiency", "excellent", "advanced", "intermediate", "proficient",
-                   "average", "beginner", "basic", "good", "fair", "poor", "working", "limited")
+LANGUAGE_LEVELS = ("mother tongue", "above average", "full professional", "professional working", "bilingual",
+                   "conversational", "native", "fluent", "fluency", "proficiency", "excellent", "advanced",
+                   "intermediate", "proficient", "average", "beginner", "elementary", "basic", "good", "fair",
+                   "poor", "working", "limited", "reading", "c2", "c1", "b2", "b1", "a2", "a1")
 
 
 SKILL_HEADINGS = ("skills", "key skills", "technical skills", "core competencies", "core competence",
@@ -903,6 +1639,39 @@ SKILL_HEADINGS = ("skills", "key skills", "technical skills", "core competencies
 SKILL_LABELS = re.compile(
     r"^(?:core competenc(?:e|ies)|key skills|skills|technical skills|areas of expertise|"
     r"key qualifications|proficiencies|technical proficiencies|computer skills)\s*[:|]\s*(.+)$", re.I)
+
+
+def _split_skill_list_item(item: str) -> list[str]:
+    """Split compact skill lists (`Python, FastAPI, SQL` or `Docker · AWS`) without breaking prose bullets."""
+    cleaned = clean_cv_line(item)
+    if not cleaned:
+        return []
+    if cleaned.endswith("."):
+        return [cleaned]
+    # Split outside parentheses on `,`, `;`, `|`, `·`, `•`.
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in cleaned:
+        if ch in "([":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]" and depth > 0:
+            depth -= 1
+            buf.append(ch)
+        elif depth == 0 and ch in ",;|·•":
+            piece = clean_cv_line("".join(buf))
+            if piece:
+                parts.append(piece)
+            buf = []
+        else:
+            buf.append(ch)
+    tail = clean_cv_line("".join(buf))
+    if tail:
+        parts.append(tail)
+    if len(parts) > 1 and all(len(part) <= 45 for part in parts):
+        return [part for part in parts if len(part) >= 2]
+    return [cleaned]
 
 
 def skills_from_lines(lines: list[str]) -> list[str]:
@@ -919,17 +1688,17 @@ def skills_from_lines(lines: list[str]) -> list[str]:
             if not value.rstrip().endswith((".", ";")) and index + 1 < len(lines):
                 following = clean_cv_line(lines[index + 1])
                 starts_lower = bool(following) and following[:1].islower()
-                if starts_lower and len(following) <= 60 and ":" not in following and heading_key(following) not in breaks | headings | {heading_key(name) for name in EXPERIENCE_HEADINGS + EDUCATION_HEADINGS}:
+                if starts_lower and len(following) <= 60 and ":" not in following and heading_key(following) not in breaks | headings:
                     value = f"{value.rstrip()} {following}"
-            for piece in re.split(r"[,;]", value):
+            for piece in re.split(r"[,;|·•]", value):
                 piece = clean_cv_line(piece)
-                if 2 < len(piece) <= 120:
+                if 1 < len(piece) <= 120:
                     found.append(piece)
             continue
         if len(clean) > 60 or heading_key(clean) not in headings:
             continue
         current = ""
-        for extra in lines[index + 1:index + 16]:
+        for extra in lines[index + 1:index + 24]:
             if heading_key(clean_cv_line(extra)) in breaks:
                 break
             marker = BULLET_RE.match(extra.strip())
@@ -938,14 +1707,24 @@ def skills_from_lines(lines: list[str]) -> list[str]:
                 continue
             if marker:
                 if current:
-                    found.append(current)
+                    found.extend(_split_skill_list_item(current))
                 current = value
             elif current:
-                current = clean_cv_line(f"{current} {value}")   # a bullet that wrapped
+                # Only join onto `current` when `extra` looks like a wrapped prose continuation.
+                wraps = (
+                    value[:1].islower()
+                    or current.endswith((",", "(", "and", "or", "of", "for", "with", "to", "in", "on"))
+                    or (current.count("(") > current.count(")"))
+                )
+                if wraps and not current.endswith("."):
+                    current = clean_cv_line(f"{current} {value}")
+                else:
+                    found.extend(_split_skill_list_item(current))
+                    current = value
             else:
                 current = value
         if current:
-            found.append(current)
+            found.extend(_split_skill_list_item(current))
     return normalize_skills(found)
 
 
@@ -955,7 +1734,12 @@ def language_entry(clean: str) -> str:
     if not tokens:
         return ""
     name = tokens[0].strip(".,;:()[]")
-    if not name or name.lower() in LANGUAGE_COLUMNS or not re.fullmatch(r"[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ' -]{1,24}", name):
+    if (
+        not name
+        or name.lower() in LANGUAGE_COLUMNS
+        or name.lower() in LANGUAGE_LEVELS
+        or not re.fullmatch(rf"{LETTER}(?:{LETTER}|[' -]){{1,24}}", name)
+    ):
         return ""
     rest = clean[len(tokens[0]):].strip(" -–—:·|,.;()[]")
     level = ""
@@ -963,18 +1747,39 @@ def language_entry(clean: str) -> str:
     for position in range(len(words)):
         phrase = " ".join(words[position:position + 2]).lower().strip(".,;:()[]")
         single = words[position].lower().strip(".,;:()[]")
-        if phrase in LANGUAGE_LEVELS:
+        if position + 1 < len(words) and phrase in LANGUAGE_LEVELS:
             level = phrase
             break
         if single in LANGUAGE_LEVELS:
-            level = single
+            level = single.upper() if re.fullmatch(r"[abc][12]", single) else single
             break
     if level:
         # "English: Oral and writing proficiency" — the level is prose, keep it whole.
-        if words and words[0].lower().strip(".,;:()[]") != level:
+        first_clean = words[0].lower().strip(".,;:()[]") if words else ""
+        if words and first_clean != level.lower() and not re.fullmatch(r"[abc][12]", first_clean):
             return f"{name} — {rest[:60]}"
         return f"{name} — {level}"
     return name if not rest else ""
+
+
+def _split_language_line(line: str) -> list[str]:
+    """Split a line holding one or more languages (`·`, `•`, `|`, `;`, or `,`)."""
+    entries: list[str] = []
+    primary_chunks = re.split(r"[·•|;]", line)
+    for chunk in primary_chunks:
+        cleaned_chunk = clean_cv_line(chunk)
+        if not cleaned_chunk:
+            continue
+        if "," in cleaned_chunk:
+            comma_pieces = [clean_cv_line(piece) for piece in cleaned_chunk.split(",") if clean_cv_line(piece)]
+            comma_entries = [language_entry(piece) for piece in comma_pieces]
+            if len(comma_pieces) >= 2 and all(comma_entries):
+                entries.extend(comma_entries)
+                continue
+        entry = language_entry(cleaned_chunk)
+        if entry:
+            entries.append(entry)
+    return entries
 
 
 def parse_languages(lines: list[str]) -> list[str]:
@@ -984,34 +1789,68 @@ def parse_languages(lines: list[str]) -> list[str]:
         match = re.match(r"^\s*languages?\s*[:|]\s*(.+)$", line, re.I)
         if not match:
             continue
-        for piece in re.split(r"[,;·|]", match.group(1)):
-            entry = language_entry(clean_cv_line(piece))
-            if entry:
-                inline.append(entry)
+        inline.extend(_split_language_line(match.group(1)))
     if inline:
         return normalize_skills(inline)
     found = section_start(lines, LANGUAGE_HEADINGS)
     if not found:
         return []
     start, remainder = found
-    end = section_index(lines, SECTION_BREAKS, start + 1) or len(lines)
+    non_lang_breaks = tuple(h for h in SECTION_BREAKS if heading_key(h) not in {heading_key(l) for l in LANGUAGE_HEADINGS})
+    end = section_index(lines, non_lang_breaks, start + 1) or len(lines)
     entries: list[str] = []
     head = remainder or re.sub(r"^\s*languages?\s*[:|·-]?\s*", "", lines[start], flags=re.I)
-    for line in [head, *lines[start + 1:end]]:
-        entry = language_entry(clean_cv_line(line))
-        if entry:
-            entries.append(entry)
+    section_lines = [line for line in [head, *lines[start + 1:end]] if line and line.strip()]
+    # Rejoin wrapped level words onto the line above ("… French —" / "reading").
+    merged_lines: list[str] = []
+    for raw_line in section_lines:
+        stripped = clean_cv_line(raw_line)
+        if merged_lines and stripped and stripped.lower() in LANGUAGE_LEVELS:
+            merged_lines[-1] = f"{merged_lines[-1]} {stripped}"
+        else:
+            merged_lines.append(raw_line)
+    for line in merged_lines:
+        entries.extend(_split_language_line(line))
     return normalize_skills(entries)
+
+
+_DOB_OR_NUMERIC_DATE_RE = re.compile(r"\b\d{1,2}[/.-]\d{1,2}[/.-](?:19|20)\d{2}\b")
+_YEAR_PAIR_RE = re.compile(r"\b(?:19|20)\d{2}\s*[–—−/-]\s*(?:19|20)\d{2}\b")
+_PHONE_CANDIDATE_RE = re.compile(r"(?<!\w)(?:\+\d{1,3}[\s().-]*)?(?:\(\d{1,5}\)[\s.-]*|\d{1,5}[\s.-]+)?\d[\d ()-]{5,18}\d(?!\w)")
+
+
+def extract_phone(text: str) -> str:
+    """Extract a phone number while rejecting 4-digit year ranges (`2016 - 2019`) and dates."""
+    masked = DATE_PATTERN.sub(" ", text)
+    masked = _DOB_OR_NUMERIC_DATE_RE.sub(" ", masked)
+    masked = _YEAR_PAIR_RE.sub(" ", masked)
+    for line in masked.splitlines():
+        labelled = re.search(r"\b(?:phone|mobile|tel|telephone|cell)\b[^:\d+]{0,8}[:#]?\s*(\+?\d[\d ()/-]{6,22}\d)", line, flags=re.I)
+        if labelled:
+            candidate = labelled.group(1).strip()
+            digits = re.sub(r"\D", "", candidate)
+            if 8 <= len(digits) <= 15 and not _YEAR_PAIR_RE.search(candidate):
+                return candidate
+    for match in _PHONE_CANDIDATE_RE.finditer(masked):
+        candidate = match.group(0).strip()
+        if _YEAR_PAIR_RE.search(candidate) or DATE_PATTERN.search(candidate):
+            continue
+        digits = re.sub(r"\D", "", candidate)
+        min_digits = 8 if candidate.startswith("+") else 9
+        if min_digits <= len(digits) <= 15:
+            return candidate
+    return ""
 
 
 def rules_fields(text: str) -> dict:
     """What the deterministic reader can see in a CV, before anything is written down."""
-    lines = cv_lines(text)
-    email_match = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)
-    phone_match = re.search(r"(?:\+?\d[\d ()-]{7,}\d)", text)
+    cleaned = normalize_cv_text(text)
+    lines = cv_lines(cleaned)
+    email_match = EMAIL_RE.search(cleaned)
+    phone = extract_phone(cleaned)
     candidate_name = parsed_name(lines)
-    lower = text.lower()
-    skills = []
+    lower = cleaned.lower()
+    skills: list[str] = []
     for key, label in KNOWN_SKILLS.items():
         if re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", lower) and label not in skills:
             skills.append(label)
@@ -1019,26 +1858,64 @@ def rules_fields(text: str) -> dict:
     if experiences:
         headline = experiences[0]["title"]
     else:
-        # Fall back to a line that reads like a job title — never a labelled field or an address.
-        headline = next((line for line in lines if 4 < len(line) < 80 and ":" not in line and not any(char.isdigit() for char in line) and not {word.lower().strip(".,") for word in line.split()} & CV_LABEL_WORDS and any(word in line.lower() for word in ("analyst", "scientist", "engineer", "research", "manager", "coordinator", "advisor", "consultant", "specialist", "developer", "officer", "lead", "teacher", "lecturer", "nurse", "accountant"))), "")
+        # Fall back to a line that reads like a job title — never a labelled field, contact header, or address.
+        headline = next(
+            (
+                line for line in lines
+                if 4 < len(line) < 80
+                and ":" not in line
+                and "@" not in line
+                and "|" not in line
+                and not any(char.isdigit() for char in line)
+                and not {word.lower().strip(".,") for word in line.split()} & CV_LABEL_WORDS
+                and any(
+                    word in line.lower()
+                    for word in (
+                        "analyst", "scientist", "engineer", "research", "manager", "coordinator",
+                        "advisor", "consultant", "specialist", "developer", "architect", "officer",
+                        "lead", "teacher", "lecturer", "nurse", "accountant",
+                    )
+                )
+            ),
+            "",
+        )
     skills.extend(skills_from_lines(lines))
-    location = parsed_location([re.sub(r"\s+", " ", line).strip() for line in text.splitlines() if line.strip()])
+    location = parsed_location(lines)
     return {
         "name": candidate_name,
         "email": email_match.group(0) if email_match else "",
-        "phone": phone_match.group(0) if phone_match else "",
+        "phone": phone,
         "headline": headline,
         "location": location,
-        "skills": skills,
+        "skills": normalize_skills(skills),
         "experiences": experiences,
         "education": parse_education(lines),
+        "projects": [],
         "languages": parse_languages(lines),
         "source_excerpt": "\n".join(lines[:180]),
     }
 
 
+def parse_profile(text: str) -> dict:
+    """Pure, side-effect-free CV parser returning normalised profile fields without touching disk."""
+    fields = rules_fields(text)
+    return {
+        "name": str(fields.get("name", "")).strip()[:100],
+        "email": str(fields.get("email", "")).strip()[:160],
+        "phone": str(fields.get("phone", "")).strip()[:80],
+        "location": str(fields.get("location", "")).strip()[:100],
+        "headline": str(fields.get("headline", "")).strip()[:220],
+        "skills": normalize_skills(fields.get("skills", [])),
+        "experiences": normalize_records(fields.get("experiences", []), 8),
+        "education": normalize_records(fields.get("education", []), 6),
+        "projects": normalize_records(fields.get("projects", []), 6),
+        "languages": normalize_skills(fields.get("languages", [])),
+        "source_excerpt": str(fields.get("source_excerpt", "")).strip()[:12000],
+    }
+
+
 def profile_from_text(text: str, uploaded_file: str, workspace_token: str) -> dict:
-    return write_profile({**rules_fields(text), "uploaded_file": uploaded_file}, workspace_token)
+    return write_profile({**parse_profile(text), "uploaded_file": uploaded_file}, workspace_token)
 
 
 def _section_from(lines: list[str], heading: str) -> list[str]:
@@ -1050,10 +1927,6 @@ def _section_from(lines: list[str], heading: str) -> list[str]:
     split = ai_reader.split_heading_line(heading)
     first = [split[1]] if split and split[1] else []
     return ["Work Experience"] + first + lines[index + 1:]
-
-
-ORG_WORDS = re.compile(r"\b(?:GmbH|AG|Ltd|Limited|Inc|LLC|PLC|University|College|Institute|Foundation|Group|Bank|Ministry|Authority|Company|Corp|Agency|Department)\b", re.I)
-ROLE_WORDS = re.compile(r"^(?:Senior|Head|Chief|Lead|Principal|Junior|Deputy|Assistant|Research|Manager|Director|Coordinator|Advisor|Engineer|Scientist|Analyst|Developer|Consultant|Specialist|Officer|Teacher|Lecturer|Intern|Trainee|Project|Programme|Program|Operations)\b", re.I)
 
 
 def doubtful_role(role: dict) -> bool:
@@ -1099,14 +1972,18 @@ def ai_hybrid_profile(text: str, uploaded_file: str, workspace_token: str) -> tu
 
     Every value still comes out of the candidate's own text: the model picks between
     candidates this code computed, or answers a bounded question about them. If TypeSafe is
-    unreachable the rules' reading is returned unchanged, and if the reading comes back thin
-    the full labelling path is tried as a rescue.
+    unreachable or disabled, the rules' reading is returned unchanged with zero network calls.
     """
+    cleaned = normalize_cv_text(text)
     if ai_reader is None:
-        return write_profile({**rules_fields(text), "uploaded_file": uploaded_file}, workspace_token), ["ai module missing"]
+        return write_profile({**parse_profile(cleaned), "uploaded_file": uploaded_file}, workspace_token), ["ai module missing"]
+    enabled_fn = getattr(ai_reader, "enabled", None)
+    api_key_fn = getattr(ai_reader, "api_key", None)
+    if callable(enabled_fn) and (not enabled_fn() or (callable(api_key_fn) and not str(api_key_fn() or "").strip())):
+        return write_profile({**parse_profile(cleaned), "uploaded_file": uploaded_file}, workspace_token), ["ai disabled"]
 
-    fields = rules_fields(text)
-    lines = cv_lines(text)
+    fields = parse_profile(cleaned)
+    lines = cv_lines(cleaned)
     units = ai_reader.merge_units(lines)
     notes: list[str] = []
     try:
@@ -1860,6 +2737,39 @@ def generate_documents(profile: dict, job_id: str, owner_email: str | None = Non
     }
 
 
+def _ingest_cv_text(raw_text: str, filename: str, token: str) -> dict:
+    """Clean, persist, and parse extracted or pasted CV text in the caller's workspace."""
+    ensure_workspace(token)
+    cleaned_text = normalize_cv_text(raw_text)
+    (workspace_root(token) / "extracted_cv.txt").write_text(cleaned_text, encoding="utf-8")
+    if ai_reader is not None and ai_reader.enabled():
+        profile, notes = ai_hybrid_profile(cleaned_text, filename, token)
+    else:
+        profile, notes = profile_from_text(cleaned_text, filename, token), []
+    used_ai = bool(notes) and not any(
+        note.startswith("rules only") or note in {"ai module missing", "ai disabled"}
+        for note in notes
+    )
+    message = (
+        "CV read — a language model helped label the tricky lines. Check every field before you go on."
+        if used_ai
+        else "CV read. Review the extracted profile before generating documents."
+    )
+    word_count = len(re.findall(r"[^\W\d_]{2,}", cleaned_text))
+    missing = [label for field, label in (("name", "candidate name"), ("experiences", "work experience")) if not profile.get(field)]
+    if word_count < MIN_USEFUL_WORDS:
+        warning = "Very little text was provided; review and complete the profile fields below."
+    elif missing:
+        warning = f"Could not automatically detect {', '.join(missing)}; please review the fields below."
+    else:
+        warning = ""
+    return {
+        "profile": profile,
+        "extracted_text": cleaned_text,
+        "warning": warning,
+        "reader": "ai" if used_ai else "rules",
+        "message": message,
+    }
 class FieldNotesHandler(SimpleHTTPRequestHandler):
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
@@ -1946,7 +2856,7 @@ class FieldNotesHandler(SimpleHTTPRequestHandler):
             path = urlparse(self.path).path
             body = self.json_body()
             token, headers = self.browser_workspace()
-            if path == "/api/upload":
+            if path in {"/api/upload", "/api/cv"}:
                 name = safe_filename(str(body.get("name", "cv.txt")))
                 encoded = str(body.get("content", ""))
                 try:
@@ -1958,20 +2868,29 @@ class FieldNotesHandler(SimpleHTTPRequestHandler):
                 destination = workspace_uploads(token) / (datetime.now().strftime("%Y%m%d-%H%M%S-") + name)
                 destination.write_bytes(content)
                 if destination.suffix.lower() in IMAGE_EXTENSIONS:
-                    return self.send_json({"scan": True, "message": SCAN_MESSAGE}, headers=headers)
-                text = extract_text(destination)
-                if looks_like_scan(destination, text):
-                    return self.send_json({"scan": True, "message": SCAN_MESSAGE}, headers=headers)
-                if len(re.findall(r"[A-Za-z]{2,}", text)) < MIN_USEFUL_WORDS:
-                    return self.send_json({"scan": True, "message": EMPTY_MESSAGE}, headers=headers)
-                if ai_reader is not None and ai_reader.enabled():
-                    profile, notes = ai_hybrid_profile(text, name, token)
-                else:
-                    profile, notes = profile_from_text(text, name, token), []
-                used_ai = bool(notes) and not any(note.startswith("rules only") or note == "ai module missing" for note in notes)
-                message = ("CV read — a language model helped label the tricky lines. Check every field before you go on."
-                           if used_ai else "CV read. Review the extracted profile before generating documents.")
-                return self.send_json({"profile": profile, "reader": "ai" if used_ai else "rules", "message": message}, headers=headers)
+                    return self.send_json({"scan": True, "message": SCAN_MESSAGE, "extracted_text": "", "warning": SCAN_MESSAGE}, headers=headers)
+                raw_text = extract_text(destination)
+                cleaned_text = normalize_cv_text(raw_text)
+                if looks_like_scan(destination, cleaned_text):
+                    return self.send_json({"scan": True, "message": SCAN_MESSAGE, "extracted_text": "", "warning": SCAN_MESSAGE}, headers=headers)
+                if len(re.findall(r"[^\W\d_]{2,}", cleaned_text)) < MIN_USEFUL_WORDS:
+                    return self.send_json({"scan": True, "message": EMPTY_MESSAGE, "extracted_text": cleaned_text, "warning": EMPTY_MESSAGE}, headers=headers)
+                return self.send_json(_ingest_cv_text(cleaned_text, name, token), headers=headers)
+            if path == "/api/import-text":
+                raw_input = body.get("text")
+                if not isinstance(raw_input, str) or not raw_input.strip():
+                    raise ValueError("Paste non-empty CV text before importing.")
+                encoded_bytes = raw_input.encode("utf-8", errors="replace")
+                if len(encoded_bytes) > MAX_IMPORT_TEXT_BYTES:
+                    raise ValueError("Pasted CV text is too large. Keep it under 512 KB.")
+                cleaned_text = normalize_cv_text(raw_input)
+                if not cleaned_text.strip() or not re.search(r"[^\W\d_]{2,}", cleaned_text):
+                    raise ValueError("Paste readable CV text before importing.")
+                raw_filename = body.get("filename") if body.get("filename") is not None else body.get("name", "pasted-cv.md")
+                filename = safe_filename(str(raw_filename or "pasted-cv.md"))
+                destination = workspace_uploads(token) / (datetime.now().strftime("%Y%m%d-%H%M%S-") + filename)
+                destination.write_bytes(encoded_bytes)
+                return self.send_json(_ingest_cv_text(cleaned_text, filename, token), headers=headers)
             if path == "/api/reset":
                 new_token, reset_headers = reset_workspace(token)
                 return self.send_json({"reset": True, "profile": empty_profile(), "message": "Everything has been reset. This workspace contains no previous CV, jobs or documents."}, headers=reset_headers)
