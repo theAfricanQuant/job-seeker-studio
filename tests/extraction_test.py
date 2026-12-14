@@ -26,18 +26,18 @@ TEXT_CASES = [
     ("job title before the name", "Senior Data Scientist\nPriya Raman\nFrankfurt, Germany\n", "Priya Raman", "Frankfurt, Germany"),
     ("name with credentials", "Priya Raman, MSc\nFrankfurt, Germany\n", "Priya Raman", "Frankfurt, Germany"),
     ("name with particles", "Maria de la Cruz Fernandez\nMadrid, Spain\n", "Maria de la Cruz Fernandez", "Madrid, Spain"),
-    ("three-part name", "Ene Sandra Macharm\nOberursel, Germany\n", "Ene Sandra Macharm", "Oberursel, Germany"),
-    ("city and country", "Tiku Allu\ntiku@example.com | +234 803 555 0199\nAbuja, Nigeria\n", "Tiku Allu", "Abuja, Nigeria"),
+    ("three-part name", "Sade Miriam Afolayan\nOberursel, Germany\n", "Sade Miriam Afolayan", "Oberursel, Germany"),
+    ("city and country", "Yemi Okoro\nyemi@example.com | +1 202 555 0142\nAbuja, Nigeria\n", "Yemi Okoro", "Abuja, Nigeria"),
     (
         "personal data block with a title after the comma",
-        "Personal Data:\nName: Ricky Sambo Macharm, PEM™\nDate of Birth: 27/10/1974\nPlace of Birth: Jos, Nigeria\nNationality: Nigerian\nAddress: Works and maintenance, National Veterinary Research Institute, Vom, Plateau State.\nE-Mail: ricky.macharm@gmail.com\nMobile #: +2347055743990; +2348033866978\n",
-        "Ricky Sambo Macharm",
+        "Personal Data:\nName: Emeka David Okoro, PEM™\nDate of Birth: 01/02/1980\nPlace of Birth: Jos, Nigeria\nNationality: Nigerian\nAddress: Works and maintenance, Example Research Institute, Vom, Plateau State.\nE-Mail: emeka.okoro@example.com\nMobile #: +12025550143; +12025550144\n",
+        "Emeka David Okoro",
         "Vom, Plateau State",
     ),
     (
         "personal data block, title without a comma",
-        "Name: Ricky Sambo Macharm PEM\nNationality: Nigerian\nAddress: Vom, Plateau State\nMobile #: +2347055743990\n",
-        "Ricky Sambo Macharm",
+        "Name: Emeka David Okoro PEM\nNationality: Nigerian\nAddress: Vom, Plateau State\nMobile #: +12025550143\n",
+        "Emeka David Okoro",
         "Vom, Plateau State",
     ),
     (
@@ -54,13 +54,13 @@ TEXT_CASES = [
         "Priya Raman",
         "Zaria, Kaduna State",
     ),
-    ("accented Spanish name on contact header line", "Jorge González | jorge.gonzalez@example.com | +34 600 123 456 | Madrid, Spain\n", "Jorge González", "Madrid, Spain"),
-    ("decomposed Unicode accent normalised to NFC", "Jorge Gonza\u0301lez\njorge.gonzalez@example.com\nMadrid\n", "Jorge González", "Madrid"),
-    ("leading honorific with three-part accented name", "Dr. María José López\nmaria.lopez@example.es | Barcelona, Spain\n", "Dr. María José López", "Barcelona, Spain"),
-    ("French and German accented name", "François Müller\nfrancois.muller@example.ch | Zurich, Switzerland\n", "François Müller", "Zurich, Switzerland"),
-    ("Nordic accented name with Eng. honorific", "Eng. Søren Østergaard\nsoren.ostergaard@example.dk | Copenhagen, Denmark\n", "Eng. Søren Østergaard", "Copenhagen, Denmark"),
+    ("accented Spanish name on contact header line", "Inés Valdés | ines.valdes@example.com | +1 202 555 0142 | Madrid, Spain\n", "Inés Valdés", "Madrid, Spain"),
+    ("decomposed Unicode accent normalised to NFC", "Inés Valde\u0301s\nines.valdes@example.com\nMadrid\n", "Inés Valdés", "Madrid"),
+    ("leading honorific with three-part accented name", "Dr. María José López\nmaria.lopez@example.com | Barcelona, Spain\n", "Dr. María José López", "Barcelona, Spain"),
+    ("French and German accented name", "François Müller\nfrancois.muller@example.com | Zurich, Switzerland\n", "François Müller", "Zurich, Switzerland"),
+    ("Nordic accented name with Eng. honorific", "Eng. Søren Østergaard\nsoren.ostergaard@example.com | Copenhagen, Denmark\n", "Eng. Søren Østergaard", "Copenhagen, Denmark"),
     ("Prof. honorific name", "Prof. François Müller\nGeneva, Switzerland\n", "Prof. François Müller", "Geneva, Switzerland"),
-    ("three-word name below CV heading", "CV\nJorge Luis González\nMadrid, Spain\n", "Jorge Luis González", "Madrid, Spain"),
+    ("three-word name below CV heading", "CV\nInés Lucía Valdés\nMadrid, Spain\n", "Inés Lucía Valdés", "Madrid, Spain"),
     ("three-word name below Resume heading", "Resume\nMaría José López\nMadrid, Spain\n", "María José López", "Madrid, Spain"),
     ("personal name containing a city word (Jane London)", "Jane London\njane.london@example.com\nLeeds, United Kingdom\n\nWork Experience\nAnalyst | Acme | 2020 - 2023 | Frankfurt", "Jane London", "Leeds, United Kingdom"),
     ("inline contact header with Jane London", "Jane London | jane@example.com | +44 20 7946 0958 | Leeds\n", "Jane London", "Leeds"),
@@ -126,7 +126,7 @@ EXPERIENCE_CASES = [
     ),
     (
         "month-name date ranges and tight inline pipes",
-        "Jorge González\n\nWork Experience\n"
+        "Inés Valdés\n\nWork Experience\n"
         "Senior Backend Engineer|FinTech Iberia|Jan 2020 – Mar 2023|Madrid\n"
         "- Built SEPA instant payment APIs in Python.\n"
         "- Cut settlement latency by 40%.\n"
@@ -140,7 +140,7 @@ EXPERIENCE_CASES = [
     ),
     (
         "full month name with 'to Present' and @ role separator",
-        "Jorge González\n\nExperience\n"
+        "Inés Valdés\n\nExperience\n"
         "Software Engineer @ ExamplePay | September 2019 to Present | Madrid\n"
         "• Designed event-driven ledger services.\n"
         "Junior Developer @ IberiaLabs | 01/2017-08/2019 | Valencia\n"
@@ -153,7 +153,7 @@ EXPERIENCE_CASES = [
     ),
     (
         "header-above-date segmentation without stealing role 2 header",
-        "Jorge González\n\nProfessional Experience\n"
+        "Inés Valdés\n\nProfessional Experience\n"
         "Staff Software Engineer — FinTech Iberia\n"
         "Jan 2021 – Mar 2024 | Madrid, Spain\n"
         "• Led migration of core ledger services to Python.\n"
@@ -283,12 +283,12 @@ LANGUAGE_CASES = [
     ),
     (
         "multi-item languages separated by middle dots in a Languages section",
-        "Jorge González\n\nLanguages\nSpanish (Native) · English (Fluent) · French (Basic)\n\nExperience\nEngineer | Acme | 2020-2023\n",
+        "Inés Valdés\n\nLanguages\nSpanish (Native) · English (Fluent) · French (Basic)\n\nExperience\nEngineer | Acme | 2020-2023\n",
         ["Spanish — native", "English — fluent", "French — basic"],
     ),
     (
         "multi-item languages separated by pipes and bullets with CEFR levels",
-        "Jorge González\n\nSpoken Languages\nSpanish — Native | English — C1 • German — B2\n",
+        "Inés Valdés\n\nSpoken Languages\nSpanish — Native | English — C1 • German — B2\n",
         ["Spanish — native", "English — C1", "German — B2"],
     ),
     (
@@ -380,7 +380,7 @@ def check_two_column_pdf(app, temp_dir: Path, failures: list[str]) -> None:
         """#set page(paper: "a4", margin: (x: 18mm, y: 16mm))
 #set text(font: "DejaVu Sans", size: 9.5pt)
 
-#text(size: 18pt, weight: "bold")[Jorge González] \\
+#text(size: 18pt, weight: "bold")[Inés Valdés] \\
 #text(size: 11pt)[Senior Backend Engineer]
 #v(8pt)
 
@@ -389,8 +389,8 @@ def check_two_column_pdf(app, temp_dir: Path, failures: list[str]) -> None:
   gutter: 24pt,
   [
     *CONTACT* \\
-    jorge.gonzalez\\@example.com \\
-    +34 600 123 456 \\
+    ines.valdes\\@example.com \\
+    +1 202 555 0142 \\
     Madrid, Spain
 
     #v(10pt)
@@ -431,16 +431,16 @@ def check_two_column_pdf(app, temp_dir: Path, failures: list[str]) -> None:
         failures.append(f"two-column PDF compile failed: {error}")
         return
     extracted = app.extract_text(pdf_output)
-    sidebar_tokens = ("jorge.gonzalez@example.com", "+34 600 123 456", "FastAPI", "Kubernetes", "Spanish")
+    sidebar_tokens = ("ines.valdes@example.com", "+1 202 555 0142", "FastAPI", "Kubernetes", "Spanish")
     main_tokens = ("FinTech Iberia", "NortePay", "Universidad Politécnica", "SEPA instant")
     for raw_line in extracted.splitlines():
         if any(s in raw_line for s in sidebar_tokens) and any(m in raw_line for m in main_tokens):
             failures.append(f"two-column PDF glued left and right columns onto one line: {raw_line!r}")
             break
     profile = app.parse_profile(extracted)
-    if profile["name"] != "Jorge González":
+    if profile["name"] != "Inés Valdés":
         failures.append(f"two-column PDF name: got {profile['name']!r}")
-    if profile["email"] != "jorge.gonzalez@example.com" or profile["phone"] != "+34 600 123 456":
+    if profile["email"] != "ines.valdes@example.com" or profile["phone"] != "+1 202 555 0142":
         failures.append(f"two-column PDF contact: got email={profile['email']!r} phone={profile['phone']!r}")
     if profile["location"] != "Madrid, Spain":
         failures.append(f"two-column PDF location: got {profile['location']!r}")
@@ -474,8 +474,8 @@ def check_two_column_pdf(app, temp_dir: Path, failures: list[str]) -> None:
   gutter: 24pt,
   [
     *CONTACT* \\
-    jorge.gonzalez\\@example.com \\
-    +34 600 123 456 \\
+    ines.valdes\\@example.com \\
+    +1 202 555 0142 \\
     Madrid, Spain
 
     #v(10pt)
@@ -489,7 +489,7 @@ def check_two_column_pdf(app, temp_dir: Path, failures: list[str]) -> None:
     English — Fluent
   ],
   [
-    #text(size: 17pt, weight: "bold")[Jorge González] \\
+    #text(size: 17pt, weight: "bold")[Inés Valdés] \\
     Senior Backend Engineer
 
     #v(8pt)
@@ -512,7 +512,7 @@ def check_two_column_pdf(app, temp_dir: Path, failures: list[str]) -> None:
         return
     extracted2 = app.extract_text(full_sidebar_pdf)
     profile2 = app.parse_profile(extracted2)
-    if profile2["name"] != "Jorge González" or len(profile2["experiences"]) != 1 or not profile2["education"]:
+    if profile2["name"] != "Inés Valdés" or len(profile2["experiences"]) != 1 or not profile2["education"]:
         failures.append(f"full-sidebar two-column PDF parse mismatch: {profile2!r}")
     if app._parse_pdftotext_bbox_xml("") != "" or app._parse_pdftotext_bbox_xml("<html><body><doc><page width='595' height='842'/></doc></body></html>") != "":
         failures.append("empty bbox XML should return empty string to trigger clean pdftotext UTF-8 fallback")
@@ -734,11 +734,20 @@ def check_company_description_before_dated_header(app, temp_dir: Path, failures:
     ], [
         ("Operations Analyst", f"Tech Group (joint venture with {description})", first_date, "", [first_bullet]),
     ])
+    check_experience_text_and_pdf(app, temp_dir, failures, "wrapped_employer_ending_on_date_line", [
+        *prior_role_lines,
+        "Operations Analyst | Tech Group (joint venture with",
+        f"{description}) | {first_date}",
+        f"• {first_bullet}",
+    ], [
+        prior_role,
+        ("Operations Analyst", f"Tech Group (joint venture with {description})", first_date, "", [first_bullet]),
+    ])
 
 
 def check_compact_inline_pipe_and_markdown_cvs(app, failures: list[str]) -> None:
     compact_cv = (
-        "Jorge Gonza\u0301lez|jorge.gonzalez@example.com|+34 600 123 456|Madrid\n"
+        "Inés Valde\u0301s|ines.valdes@example.com|+1 202 555 0142|Madrid\n"
         "Skills\n"
         "Python|FastAPI|PostgreSQL|Docker\n"
         "Experience\n"
@@ -751,9 +760,9 @@ def check_compact_inline_pipe_and_markdown_cvs(app, failures: list[str]) -> None
         "Languages: Spanish (Native)|English (C1)|French (Basic)\n"
     )
     parsed = app.parse_profile(compact_cv)
-    if parsed["name"] != "Jorge González":
+    if parsed["name"] != "Inés Valdés":
         failures.append(f"compact pipe CV name: got {parsed['name']!r}")
-    if parsed["email"] != "jorge.gonzalez@example.com" or parsed["phone"] != "+34 600 123 456" or parsed["location"] != "Madrid":
+    if parsed["email"] != "ines.valdes@example.com" or parsed["phone"] != "+1 202 555 0142" or parsed["location"] != "Madrid":
         failures.append(f"compact pipe CV contact mismatch: {parsed['email']!r} / {parsed['phone']!r} / {parsed['location']!r}")
     if len(parsed["experiences"]) != 2:
         failures.append(f"compact pipe CV experiences count: {len(parsed['experiences'])}")
@@ -772,7 +781,7 @@ def check_compact_inline_pipe_and_markdown_cvs(app, failures: list[str]) -> None
 
     # Year-range phone guard: 4-digit year ranges and numeric dates must never match as phone numbers.
     no_phone_cv = (
-        "Jorge González\njorge.gonzalez@example.com | Madrid, Spain\nDate of Birth: 14/05/1990\n\n"
+        "Inés Valdés\nines.valdes@example.com | Madrid, Spain\nDate of Birth: 14/05/1990\n\n"
         "Work Experience\nSoftware Engineer | FinTech Iberia | 2016 - 2019 | Madrid\n"
         "• Built risk pipelines from 01/2017 - 03/2019.\n"
     )
@@ -780,8 +789,8 @@ def check_compact_inline_pipe_and_markdown_cvs(app, failures: list[str]) -> None
         failures.append(f"year-range phone guard failed: got {app.parse_profile(no_phone_cv)['phone']!r}")
 
     # Pasted Markdown CV (unit-level check).
-    markdown_cv = """# Jorge González
-**Senior Backend Engineer** | [jorge.gonzalez@example.com](mailto:jorge.gonzalez@example.com) | +34 600 123 456 | Madrid, Spain
+    markdown_cv = """# Inés Valdés
+**Senior Backend Engineer** | [ines.valdes@example.com](mailto:ines.valdes@example.com) | +1 202 555 0142 | Madrid, Spain
 
 ## Skills
 - `Python`, `FastAPI`, `PostgreSQL`, `Docker`
@@ -801,7 +810,7 @@ def check_compact_inline_pipe_and_markdown_cvs(app, failures: list[str]) -> None
 Spanish (Native) · English (Fluent)
 """
     md_parsed = app.parse_profile(markdown_cv)
-    if md_parsed["name"] != "Jorge González" or md_parsed["email"] != "jorge.gonzalez@example.com":
+    if md_parsed["name"] != "Inés Valdés" or md_parsed["email"] != "ines.valdes@example.com":
         failures.append(f"markdown CV header mismatch: {md_parsed['name']!r} / {md_parsed['email']!r}")
     if len(md_parsed["experiences"]) != 2:
         failures.append(f"markdown CV roles mismatch: {md_parsed['experiences']!r}")
@@ -889,7 +898,7 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
   <w:body>
     <w:p>
       <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/><w:tab w:val="right" w:pos="9000"/></w:tabs></w:pPr>
-      <w:r><w:t>Jorge González</w:t><w:tab/><w:t>jorge.gonzalez@example.com</w:t></w:r>
+      <w:r><w:t>Inés Valdés</w:t><w:tab/><w:t>ines.valdes@example.com</w:t></w:r>
       <w:r>
         <mc:AlternateContent>
           <mc:Choice Requires="wps">
@@ -944,7 +953,7 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
     with zipfile.ZipFile(docx_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("word/document.xml", document_xml)
     extracted = app.extract_text(docx_path)
-    if "\t" not in extracted or "\n" not in extracted or "Jorge Gonzálezjorge" in extracted:
+    if "\t" not in extracted or "\n" not in extracted or "Inés Valdésines" in extracted:
         failures.append(f".docx <w:tab/> or <w:br/> lost during extraction: {extracted!r}")
     if extracted.splitlines()[0].startswith("\t") or extracted.count("Madrid, Spain") != 1:
         failures.append(f".docx <w:pPr><w:tabs> leaked or multi-Choice textbox duplicated: {extracted!r}")
@@ -957,7 +966,7 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
     if "Skills: Python, SQL" not in extracted:
         failures.append(f".docx AlternateContent without Choice failed to read Fallback: {extracted!r}")
     parsed = app.parse_profile(extracted)
-    if parsed["name"] != "Jorge González" or parsed["email"] != "jorge.gonzalez@example.com" or parsed["location"] != "Madrid, Spain":
+    if parsed["name"] != "Inés Valdés" or parsed["email"] != "ines.valdes@example.com" or parsed["location"] != "Madrid, Spain":
         failures.append(f".docx parsed header mismatch: {parsed!r}")
     if len(parsed["experiences"]) != 1 or (parsed["experiences"][0]["title"], parsed["experiences"][0]["subtitle"], parsed["experiences"][0]["dates"], parsed["experiences"][0]["bullets"]) != ("Senior Backend Engineer", "FinTech Iberia", "Jan 2020 – Mar 2023", ["Built distributed payment services in Python."]):
         failures.append(f".docx parsed experience mismatch: {parsed['experiences']!r}")
@@ -981,7 +990,7 @@ def check_ai_network_guard(app, temp_dir: Path, failures: list[str]) -> None:
     dotenv_file = temp_dir / "populated_ai.env"
     dotenv_file.write_text('TYPESAFE_API_KEY="dotenv-populated-secret"\n', encoding="utf-8")
 
-    sample_cv = "Jorge González\njorge.gonzalez@example.com\nMadrid, Spain\n\nWork Experience\nSoftware Engineer | FinTech Iberia | 2020 - 2023\n• Built payment APIs.\n"
+    sample_cv = "Inés Valdés\nines.valdes@example.com\nMadrid, Spain\n\nWork Experience\nSoftware Engineer | FinTech Iberia | 2020 - 2023\n• Built payment APIs.\n"
     urllib.request.urlopen = forbidden_urlopen
     try:
         # 1. Explicit `FIELD_NOTES_AI_ENV` works ONLY when `TYPESAFE_API_KEY` is not set in `os.environ`.
@@ -1027,14 +1036,14 @@ def check_ai_network_guard(app, temp_dir: Path, failures: list[str]) -> None:
                 builtins.open = guard_dotenv_open
             try:
                 profile, notes = app.ai_hybrid_profile(sample_cv, "sample.txt", "network-guard-token")
-                if profile["name"] != "Jorge González" or not profile["experiences"]:
+                if profile["name"] != "Inés Valdés" or not profile["experiences"]:
                     failures.append(f"AI guard fallback corrupted profile ({ai_flag!r}, {api_key_val!r}): {profile!r}")
                 if "ai disabled" not in notes:
                     failures.append(f"AI guard expected ['ai disabled'] note ({ai_flag!r}, {api_key_val!r}), got {notes!r}")
                 for fn_label, call_fn in (
                     ("_post", lambda: ai_reader._post({"line": "Jorge"}, key="caller-supplied-key")),
                     ("_ask", lambda: ai_reader._ask("Pick one", {"a": "option a", "none": "none"}, {"x": 1}, key="caller-supplied-key")),
-                    ("classify", lambda: ai_reader.classify(["Jorge González", "Engineer | Acme | 2020 - 2023"], key="caller-supplied-key")),
+                    ("classify", lambda: ai_reader.classify(["Inés Valdés", "Engineer | Acme | 2020 - 2023"], key="caller-supplied-key")),
                 ):
                     try:
                         call_fn()

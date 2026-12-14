@@ -274,32 +274,41 @@ def _parse_edited_header_against_existing(header_line: str, existing: dict) -> t
     if header == full_existing or (not lc and dc and header == f"{tc} | {oc} | {dc}"):
         return (t0, o0, d0, l0)
 
-    # A pipe-separated date field can start with the old dates, so check the unchanged fields first.
     title_org_prefix = f"{tc} | {oc} | "
     location_suffix = f" | {lc}"
+    if tc and oc:
+        prefix = f"{title_org_prefix}{dc} | "
+        if header.startswith(prefix):
+            tail = header[len(prefix):].split(" | ")
+            location_start = 0
+            for part in tail[:-1]:
+                # Require a full range here. A bare year can be a postcode in the new location.
+                if not dc or not DATE_PATTERN.fullmatch(part):
+                    break
+                location_start += 1
+            dates = " | ".join([d0, *tail[:location_start]])
+            location = " | ".join(tail[location_start:]).strip()
+            return (t0, o0, dates, location)
+        if lc and dc and header == f"{title_org_prefix}{dc}":
+            return (t0, o0, d0, "")
+
+    # Anchor a date-only edit against the full, potentially pipe-separated location.
     if header.startswith(title_org_prefix) and (not lc or header.endswith(location_suffix)):
         edited_dates = header[len(title_org_prefix):].removesuffix(location_suffix)
         date_parts = edited_dates.split("|")
         if len(date_parts) > 1 and all(_RECORD_DATE_PART_PATTERN.fullmatch(part.strip()) for part in date_parts):
             return (t0, o0, edited_dates, l0)
 
-    # 1. Location edited, possibly after an extension of the existing dates.
-    if tc and oc and (dc or " |  | " in f"{tc} | {oc} | {dc} | "):
-        prefix = f"{tc} | {oc} | {dc} | "
-        if header.startswith(prefix):
-            tail = header[len(prefix):].split(" | ")
-            location_start = 0
-            if dc:
-                # Keep at least one field for the location, which can itself contain pipes.
-                for part in tail[:-1]:
-                    if not _RECORD_DATE_PART_PATTERN.fullmatch(part):
-                        break
-                    location_start += 1
-            dates = " | ".join([d0, *tail[:location_start]])
-            location = " | ".join(tail[location_start:]).strip()
-            return (t0, o0, dates, location)
-        if lc and dc and header == f"{tc} | {oc} | {dc}":
-            return (t0, o0, d0, "")
+    # When both fields change, keep consecutive date parts together and reserve a location slot.
+    if tc and oc and header.startswith(title_org_prefix):
+        tail = header[len(title_org_prefix):].split(" | ")
+        date_end = 0
+        for part in tail[:-1]:
+            if not _RECORD_DATE_PART_PATTERN.fullmatch(part):
+                break
+            date_end += 1
+        if date_end > 1:
+            return (t0, o0, " | ".join(tail[:date_end]), " | ".join(tail[date_end:]))
 
     # 2. Organization or dates edited (title and location unchanged)
     if tc:
@@ -536,7 +545,7 @@ def normalize_text(text: str) -> str:
     """Normalise Unicode accents to NFC and strip invisible extractor characters.
 
     Word exports and `pdftotext` emit zero-width spaces inside field labels
-    ("Name:\u200b Ricky") and decomposed accents ("Gonza\u0301lez"), which silently
+    ("Name:\u200b Priya") and decomposed accents ("Gonza\u0301lez"), which silently
     break downstream patterns unless normalised first.
     """
     text = unicodedata.normalize("NFC", text)
@@ -1136,7 +1145,7 @@ HONORIFIC_WORDS = {"dr", "prof", "eng", "ing", "mr", "mrs", "ms", "mx", "rev"}
 # Lowercase name particles ("Maria de la Cruz", "van der Berg") are still a person.
 NAME_PARTICLES = {"de", "del", "della", "der", "den", "van", "von", "bin", "ibn", "al", "el", "da", "di", "du", "dos", "das", "le", "la", "los", "mac", "mc", "ap", "af", "o"}
 
-# Professional titles that trail a name ("Ricky Sambo Macharm, PEM™") are not the name.
+# Professional titles that trail a name ("Emeka David Okoro, PEM™") are not the name.
 CREDENTIAL_WORDS = {"pem", "cpm", "pmp", "mba", "msc", "m.sc", "bsc", "b.sc", "phd", "ph.d", "acca", "fcca", "aca",
                     "cfa", "cpa", "ceng", "c.eng", "rn", "md", "pgd", "hnd", "ond", "cipm", "cipd", "mnim", "fca",
                     "ccna", "pmi", "shrm", "meng", "beng", "ba", "ma", "llb", "llm", "dr", "prof", "eng", "csm",
@@ -1258,6 +1267,7 @@ def normalize_cv_text(text: str) -> str:
         if not in_code_fence:
             line = re.sub(r"^#{1,6}\s+", "", line)
             line = re.sub(r"^(?:[*•●○◦▪▫‣]|[-–—](?=\s))\s+", "• ", line)
+            line = re.sub(r"\[[^\[\]\n]+\]\(<?((?:mailto|tel):[^()<>\s]+)>?\)", r"\1", line, flags=re.I)
             line = re.sub(r"\[([^\[\]\n]+)\]\([^()\s]+\)", r"\1", line)
             line = re.sub(r"\*\*([^\n*]+?)\*\*", r"\1", line)
             line = re.sub(r"(?<![A-Za-z0-9])__([^\n_]+?)__(?![A-Za-z0-9])", r"\1", line)
@@ -1285,7 +1295,7 @@ def _is_standalone_email_or_page_line(line: str) -> bool:
         return True
     if "@" not in line or not EMAIL_RE.search(line):
         return False
-    without_label = re.sub(r"^\s*(?:e-?mail(?:\s+address)?|mail)\s*[:|\-–]?\s*", "", line, flags=re.I)
+    without_label = re.sub(r"^\s*(?:mailto:|(?:e-?mail(?:\s+address)?|mail)\s*[:|\-–]?)\s*", "", line, flags=re.I)
     remainder = EMAIL_RE.sub(" ", without_label)
     remainder = re.sub(r"[\s,;:|·•()\[\]<>-]+", "", remainder)
     return remainder == ""
@@ -1380,7 +1390,7 @@ def name_candidate(line: str) -> str:
             continue
         if heading_key(candidate) in all_section_keys:
             continue
-        # Strip known trailing credentials ("Ricky Sambo Macharm PEM", "PRIYA RAMAN MBA"), keeping honorifics ("Dr.")
+        # Strip known trailing credentials ("Emeka David Okoro PEM", "PRIYA RAMAN MBA"), keeping honorifics ("Dr.")
         # and preserving uppercase surnames ("Anna Maria LIU").
         lead_count = 0
         while lead_count < len(words) and words[lead_count].lower().strip(".'-") in HONORIFIC_WORDS:
@@ -1994,12 +2004,25 @@ def absorb_bleed(rows: list[str]) -> list[str]:
     moved on to the next date ("10/2020 – 10/2022   and other GET.transform donors).").
     Only peel out that leading date when an undated role header actually sits below it
     and the previous line did not end with a preposition governing the date range.
+    Rejoin parenthetical headers that close on the date line before splitting entries.
     """
     merged: list[str] = []
     for idx, line in enumerate(rows):
         if BULLET_RE.match(line.strip()):
             merged.append(line)
             continue
+        date = DATE_PATTERN.search(line)
+        if date and merged:
+            previous = merged[-1].strip()
+            open_parentheses = previous.count("(") - previous.count(")")
+            continuation = line[:date.start()]
+            if (
+                open_parentheses > 0
+                and continuation.count(")") - continuation.count("(") >= open_parentheses
+                and _looks_like_explicit_role_header_line(previous, DATE_PATTERN)
+            ):
+                merged[-1] = f"{previous} {line.strip()}"
+                continue
         clean = clean_cv_line(line)
         lead = re.match(r"^(" + DATE_RANGE + r")\s+(\S.*)$", clean, re.I)
         if lead and merged:

@@ -296,7 +296,7 @@ def header_choice(candidates: list[str], dates: str, key: str | None = None) -> 
 
 
 def clean_name_line(line: str) -> str:
-    """Strip a label the model's line may still carry: 'Name Ene Sandra Macharm' → 'Ene Sandra…'."""
+    """Strip a label the model's line may still carry: 'Name Sade Miriam Afolayan' → 'Sade Miriam…'."""
     value = re.sub(r"^\s*(?:full\s+name|name)\b\s*[:\-–]?\s*", "", line, flags=re.I)
     return re.sub(r"\s+", " ", value).strip(" ,;:|•·-")
 

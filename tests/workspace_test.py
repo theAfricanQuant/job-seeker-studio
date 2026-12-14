@@ -70,8 +70,8 @@ def main() -> None:
 
             # Verify POST /api/import-text end-to-end with pasted Markdown CV.
             markdown_cv = (
-                "# Jorge González\n"
-                "**Senior Backend Engineer** | jorge.gonzalez@example.com | +34 600 123 456 | Madrid, Spain\n\n"
+                "# Inés Valdés\n"
+                "**Senior Backend Engineer** | [Email](mailto:ines.valdes@example.com) | [Call](tel:+1-202-555-0142) | Madrid, Spain\n\n"
                 "## Skills\n"
                 "- `Python`, `FastAPI`, `PostgreSQL`\n\n"
                 "## Work Experience\n"
@@ -82,8 +82,7 @@ def main() -> None:
             )
             status, imported, _ = call(port, "POST", "/api/import-text", {"text": markdown_cv, "filename": "pasted-cv.md"}, cookie=cookie)
             assert status == 200, imported
-            assert imported["profile"]["name"] == "Jorge González", imported
-            assert imported["profile"]["email"] == "jorge.gonzalez@example.com"
+            assert imported["profile"]["name"] == "Inés Valdés", imported
             assert imported["profile"]["uploaded_file"] == "pasted-cv.md"
             assert len(imported["profile"]["experiences"]) == 1
             assert imported["profile"]["experiences"][0]["title"] == "Senior Backend Engineer"
@@ -99,12 +98,20 @@ def main() -> None:
 
             # Verify POST /api/upload and POST /api/cv return `extracted_text` alongside `profile`.
             encoded_cv = base64.b64encode(markdown_cv.encode("utf-8")).decode("ascii")
+            markdown_results = [imported]
             for upload_route in ("/api/upload", "/api/cv"):
-                status, uploaded, _ = call(port, "POST", upload_route, {"name": "jorge.md", "content": encoded_cv}, cookie=cookie)
+                status, uploaded, _ = call(port, "POST", upload_route, {"name": "candidate.md", "content": encoded_cv}, cookie=cookie)
                 assert status == 200, (upload_route, uploaded)
-                assert uploaded["profile"]["name"] == "Jorge González"
-                assert "extracted_text" in uploaded and "Jorge González" in uploaded["extracted_text"]
+                assert uploaded["profile"]["name"] == "Inés Valdés"
+                assert "extracted_text" in uploaded and "Inés Valdés" in uploaded["extracted_text"]
                 assert uploaded["reader"] == "rules" and "message" in uploaded
+                markdown_results.append(uploaded)
+
+            for result in markdown_results:
+                assert result["profile"]["email"] == "ines.valdes@example.com", result
+                assert result["profile"]["phone"] == "+1-202-555-0142", result
+                assert "mailto:ines.valdes@example.com" in result["extracted_text"]
+                assert "tel:+1-202-555-0142" in result["extracted_text"]
 
             # Verify write_profile() `*_text` edit persistence when stale arrays coexist in payload.
             status, before_edit, _ = call(port, "GET", "/api/profile", cookie=cookie)
@@ -146,7 +153,7 @@ def main() -> None:
                 "POST",
                 "/api/profile",
                 {
-                    "name": "Jorge González",
+                    "name": "Inés Valdés",
                     "experiences": [{"title": "Array Only Role", "subtitle": "Example Org", "dates": "2024", "location": "Madrid", "bullets": ["Verified backward compatibility."]}],
                 },
                 cookie=cookie,
@@ -471,14 +478,15 @@ def main() -> None:
                     ["Built distributed research tooling."],
                 ), (old_dates, new_dates, rec)
 
-            # Pipe-separated dates can include a single year alongside full ranges, even when location changes.
+            # Preserve date ranges across combined edits and leave a postcode in the location.
             date_edits = (
                 ("2020–2021 | 2022–2024", [
                     (old_dates, location, location)
                     for old_dates in ("", "2020–2021", "2022–2024")
                     for location in ("", "Leeds | York")
-                ]),
-                ("2018 | 2020–2023", [("2018", "Leeds", "Leeds"), ("2018", "Leeds", "York")]),
+                ] + [("", "Leeds", "Sydney")]),
+                ("2018 | 2020–2023", [("", "Leeds", "York"), ("2018", "Leeds", "Leeds"), ("2018", "Leeds", "York")]),
+                ("2018", [("2018", location, "2000 | Sydney") for location in ("Leeds", "Sydney")]),
             )
             for new_dates, prior_fields in date_edits:
                 for old_dates, old_location, new_location in prior_fields:
