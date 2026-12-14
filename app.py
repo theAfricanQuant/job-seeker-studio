@@ -274,12 +274,13 @@ def _parse_edited_header_against_existing(header_line: str, existing: dict) -> t
     if header == full_existing or (not lc and dc and header == f"{tc} | {oc} | {dc}"):
         return (t0, o0, d0, l0)
 
-    # Multiple date ranges can contain the old dates, so check the unchanged fields first.
+    # A pipe-separated date field can start with the old dates, so check the unchanged fields first.
     title_org_prefix = f"{tc} | {oc} | "
     location_suffix = f" | {lc}"
     if header.startswith(title_org_prefix) and (not lc or header.endswith(location_suffix)):
         edited_dates = header[len(title_org_prefix):].removesuffix(location_suffix)
-        if "|" in edited_dates and all(DATE_PATTERN.fullmatch(part.strip()) for part in edited_dates.split("|")):
+        date_parts = edited_dates.split("|")
+        if len(date_parts) > 1 and all(_RECORD_DATE_PART_PATTERN.fullmatch(part.strip()) for part in date_parts):
             return (t0, o0, edited_dates, l0)
 
     # 1. Location edited (t0, o0, d0 unchanged)
@@ -1688,6 +1689,7 @@ DATE_RANGE = (
     rf"(?:{_DATE_ENDPOINT}|\b(?:till\s+date|to\s+date|present|current|now|date|actualidad|heute)\b)"
 )
 DATE_PATTERN = re.compile(DATE_RANGE, re.I)
+_RECORD_DATE_PART_PATTERN = re.compile(rf"(?:{DATE_RANGE}|{_DATE_ENDPOINT})", re.I)
 
 ORG_WORDS = re.compile(
     r"\b(?:GmbH|AG|Ltd|Limited|Inc|LLC|PLC|S\.L\.|S\.A\.|B\.V\.|ApS|A/S|SAS|SARL|"
@@ -2037,6 +2039,25 @@ _HEADER_CONNECTORS = frozenset({
 })
 
 
+def _looks_like_dashed_company_description(text: str) -> bool:
+    """Recognize company descriptions such as "adidas AG — Germany’s largest sportswear supplier"."""
+    parts = re.split(r"\s*[—–]\s*", text, maxsplit=1)
+    if len(parts) != 2 or not all(parts) or _has_structured_header_delimiters(text):
+        return False
+    employer, description = parts
+    suffix = employer.split()[-1].rstrip(".")
+    if not suffix[:1].isupper() or not ORG_WORDS.fullmatch(suffix):
+        return False
+    if not description[0].isupper() or EMPLOYER_FIRST_ROLE.match(description) or ROLE_WORDS.match(description):
+        return False
+    prose_words = [
+        word for word in re.findall(r"\b\w+\b", description)
+        if len(word) > 1 and _starts_lowercase_prose(word)
+        and word.lower() not in _HEADER_CONNECTORS and word.lower() not in CV_ROLE_WORDS
+    ]
+    return len(prose_words) >= 2
+
+
 def _has_dashed_role_header_parts(text: str) -> bool:
     parts = re.split(r"\s*[—–]\s*", text, maxsplit=1)
     if len(parts) != 2 or not all(parts):
@@ -2058,6 +2079,8 @@ def _has_dashed_role_header_parts(text: str) -> bool:
 def _looks_like_explicit_role_header_line(raw: str, date_pattern: re.Pattern) -> bool:
     cleaned = clean_cv_line(raw)
     if not cleaned or len(cleaned) > 130 or BULLET_RE.match(raw) or date_pattern.search(raw):
+        return False
+    if _looks_like_dashed_company_description(cleaned):
         return False
     if (
         _starts_lowercase_prose(cleaned)
@@ -2263,10 +2286,14 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
             if not clean:
                 continue
             marker = BULLET_RE.match(line.strip())
-            if marker:
+            starts_description = (
+                not marker and (not current or _ends_sentence_punctuation(current))
+                and _looks_like_dashed_company_description(clean)
+            )
+            if marker or starts_description:
                 if current:
                     bullets.append(current)
-                current = clean_cv_line(marker.group(1))
+                current = clean_cv_line(marker.group(1)) if marker else clean
             elif current and (len(current) < 220 or (clean[:1].islower() and len(current) < 460)):
                 current = clean_cv_line(current + " " + clean)
             elif current:
@@ -2300,6 +2327,9 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
         header_idxs: list[int] = []
         candidate_idx = boundary - 1
         while candidate_idx >= lower_bound and len(header_idxs) < 2 and candidate_idx not in claimed_lines:
+            # Keep a company's description with its own entry when the next header is already found.
+            if header_idxs and _looks_like_dashed_company_description(clean_cv_line(chunk[candidate_idx])):
+                break
             if _is_pre_date_header_line(chunk, candidate_idx, date_pattern, lower_bound=lower_bound):
                 header_idxs.append(candidate_idx)
                 candidate_idx -= 1
@@ -2401,7 +2431,7 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
         cursor = header_index + 1
         while cursor < len(segment) and not BULLET_RE.match(segment[cursor].strip()):
             following_line = clean_cv_line(segment[cursor])
-            if not following_line:
+            if not following_line or _looks_like_dashed_company_description(following_line):
                 break
             previous_raw = segment[cursor - 1].strip()
             previous_no_date = date_pattern.sub(" ", previous_raw).strip(" ·|,-")
@@ -2457,7 +2487,10 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
             following = following[1:]
         bullets = collect_bullets(following)
         orphans = collect_bullets(segment[1:header_index])
-        if orphans and records:
+        if orphans and _looks_like_dashed_company_description(clean_cv_line(segment[header_index])):
+            # A description can be the only company line in a dated block that starts with bullets.
+            bullets = orphans + bullets
+        elif orphans and records:
             # Lines printed above the title of this entry close the entry before it.
             records[-1]["bullets"] = (records[-1]["bullets"] + orphans)[:10]
         if title and (organisation or bullets):

@@ -651,39 +651,81 @@ Software Engineer | Example Org | 2021 – Present \\
                 failures.append(f"short-header 3-row two-column PDF missing skill {expected_skill!r}: {prof5['skills']!r}")
 
 
+def check_experience_text_and_pdf(app, temp_dir: Path, failures: list[str], name, lines, expected) -> None:
+    lines = ["Jane London", "Work Experience", *lines]
+    typst_source = temp_dir / f"{name}.typ"
+    pdf_output = temp_dir / f"{name}.pdf"
+    typst_source.write_text(
+        '\n'.join(f'#text(font: "DejaVu Sans")[{line}] #linebreak()' for line in lines), encoding="utf-8"
+    )
+    compiled, error = app.compile_typst(typst_source, pdf_output)
+    if not compiled:
+        failures.append(f"{name} PDF compile failed: {error}")
+    inputs = [("pasted text", "\n".join(lines))]
+    if compiled:
+        inputs.append(("PDF extract", app.extract_text(pdf_output)))
+    for label, body in inputs:
+        roles = app.parse_profile(body)["experiences"]
+        got = [(r["title"], r["subtitle"], r["dates"], r["location"], r["bullets"]) for r in roles]
+        if got != expected:
+            failures.append(f"{name} in {label}: got {got!r}, expected {expected!r}")
+
+
 def check_wrapped_bullet_before_dated_header(app, temp_dir: Path, failures: list[str]) -> None:
-    lines = [
-        "Jane London",
-        "Work Experience",
+    check_experience_text_and_pdf(app, temp_dir, failures, "wrapped_bullet", [
         "Engineer | Example Org | 2022 – Present",
         "• Coordinated delivery with several suppliers,",
         "including adidas AG — a key regional partner",
         "Senior Analyst | Prior Org",
         "03/2019 – 01/2022",
         "• Built reporting tools.",
-    ]
-    expected = [
-        ("Engineer", "Example Org", "2022 – Present", [
+    ], [
+        ("Engineer", "Example Org", "2022 – Present", "", [
             "Coordinated delivery with several suppliers, including adidas AG — a key regional partner",
         ]),
-        ("Senior Analyst", "Prior Org", "03/2019 – 01/2022", ["Built reporting tools."]),
+        ("Senior Analyst", "Prior Org", "03/2019 – 01/2022", "", ["Built reporting tools."]),
+    ])
+
+
+def check_company_description_before_dated_header(app, temp_dir: Path, failures: list[str]) -> None:
+    description = "adidas AG — Germany’s largest sportswear supplier"
+    first_date = "01/2022 – 06/2024"
+    first_bullet = "Improved warehouse reporting."
+    prior_role_lines = [
+        "Electrical Engineer | Prior Org",
+        "03/2019 – 01/2022",
+        "• Designed control panels.",
     ]
-    typst_source = temp_dir / "wrapped_bullet.typ"
-    pdf_output = temp_dir / "wrapped_bullet.pdf"
-    typst_source.write_text(
-        '\n'.join(f'#text(font: "DejaVu Sans")[{line}] #linebreak()' for line in lines), encoding="utf-8"
-    )
-    compiled, error = app.compile_typst(typst_source, pdf_output)
-    if not compiled:
-        failures.append(f"wrapped bullet PDF compile failed: {error}")
-    inputs = [("pasted text", "\n".join(lines))]
-    if compiled:
-        inputs.append(("PDF extract", app.extract_text(pdf_output)))
-    for label, body in inputs:
-        roles = app.parse_profile(body)["experiences"]
-        got = [(r["title"], r["subtitle"], r["dates"], r["bullets"]) for r in roles]
-        if got != expected:
-            failures.append(f"{label} misplaced a wrapped bullet before a dated header: {got!r}")
+    prior_role = ("Electrical Engineer", "Prior Org", "03/2019 – 01/2022", "", ["Designed control panels."])
+    check_experience_text_and_pdf(app, temp_dir, failures, "dated_adidas_description", [
+        first_date,
+        f"• {first_bullet}",
+        description,
+        *prior_role_lines,
+    ], [
+        ("adidas AG", "Germany’s largest sportswear supplier", first_date, "", [first_bullet]),
+        prior_role,
+    ])
+    check_experience_text_and_pdf(app, temp_dir, failures, "adidas_description_after_bullet", [
+        "Operations Analyst | adidas AG",
+        first_date,
+        f"• {first_bullet}",
+        description,
+        *prior_role_lines,
+    ], [
+        ("Operations Analyst", "adidas AG", first_date, "", [first_bullet, description]),
+        prior_role,
+    ])
+    check_experience_text_and_pdf(app, temp_dir, failures, "adidas_description_before_bullet", [
+        "Operations Analyst | adidas AG",
+        first_date,
+        description,
+        f"• {first_bullet}",
+        *prior_role_lines,
+    ], [
+        ("Operations Analyst", "adidas AG", first_date, "", [description, first_bullet]),
+        prior_role,
+    ])
 
 
 def check_compact_inline_pipe_and_markdown_cvs(app, failures: list[str]) -> None:
@@ -1215,6 +1257,7 @@ def main() -> None:
 
         check_two_column_pdf(app, temp_dir, failures)
         check_wrapped_bullet_before_dated_header(app, temp_dir, failures)
+        check_company_description_before_dated_header(app, temp_dir, failures)
         check_compact_inline_pipe_and_markdown_cvs(app, failures)
         check_hard_text_fixtures(app, failures)
         check_docx_tabs_and_breaks(app, temp_dir, failures)

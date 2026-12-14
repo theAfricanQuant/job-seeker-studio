@@ -471,10 +471,17 @@ def main() -> None:
                     ["Built distributed research tooling."],
                 ), (old_dates, new_dates, rec)
 
-            # The prior dates can be blank or match either end of the new date field.
-            new_dates = "2020–2021 | 2022–2024"
-            for old_dates in ("", "2020–2021", "2022–2024"):
-                for location in ("", "Leeds | York"):
+            # Pipe-separated dates can include a single year alongside full ranges.
+            date_edits = (
+                ("2020–2021 | 2022–2024", [
+                    (old_dates, location)
+                    for old_dates in ("", "2020–2021", "2022–2024")
+                    for location in ("", "Leeds | York")
+                ]),
+                ("2018 | 2020–2023", [("2018", "Leeds")]),
+            )
+            for new_dates, prior_fields in date_edits:
+                for old_dates, location in prior_fields:
                     status, saved, _ = call(
                         port, "POST", "/api/profile",
                         {"experiences": [{
