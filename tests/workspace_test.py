@@ -22,17 +22,22 @@ def load_app():
     return app
 
 
-def call(port: int, method: str, path: str, body: dict | None = None, cookie: str = "") -> tuple[int, dict, str]:
+def call_raw(port: int, method: str, path: str, raw_body: str | bytes | None = None, cookie: str = "") -> tuple[int, dict, str]:
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     headers = {"Content-Type": "application/json"}
     if cookie:
         headers["Cookie"] = cookie
-    connection.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
+    encoded = raw_body.encode("utf-8") if isinstance(raw_body, str) else raw_body
+    connection.request(method, path, body=encoded, headers=headers)
     response = connection.getresponse()
     payload = json.loads(response.read().decode("utf-8"))
     set_cookie = response.getheader("Set-Cookie") or ""
     connection.close()
     return response.status, payload, set_cookie
+
+
+def call(port: int, method: str, path: str, body: dict | None = None, cookie: str = "") -> tuple[int, dict, str]:
+    return call_raw(port, method, path, json.dumps(body) if body is not None else None, cookie=cookie)
 
 
 def main() -> None:
@@ -147,6 +152,134 @@ def main() -> None:
                 cookie=cookie,
             )
             assert status == 200 and array_only["profile"]["experiences"][0]["title"] == "Array Only Role"
+
+            # B2(a): Unchanged browser form save preserves records whose title contains `|` (including location "Leeds").
+            pipe_title_seed = call(
+                port,
+                "POST",
+                "/api/profile",
+                {
+                    "name": "Jane London",
+                    "experiences": [
+                        {
+                            "title": "Engineer | Research",
+                            "subtitle": "Example Org",
+                            "dates": "2020–2023",
+                            "location": "Leeds",
+                            "bullets": ["Built distributed research tooling."],
+                        }
+                    ],
+                    "projects": [
+                        {
+                            "title": "Core | Ledger",
+                            "subtitle": "Maintainer",
+                            "dates": "2022",
+                            "location": "Leeds",
+                            "bullets": ["Open-source settlement library."],
+                        }
+                    ],
+                    "education": [
+                        {
+                            "title": "MSc | Computing",
+                            "subtitle": "University of Leeds",
+                            "dates": "2018–2020",
+                            "location": "Leeds",
+                            "bullets": [],
+                        }
+                    ],
+                },
+                cookie=cookie,
+            )
+            assert pipe_title_seed[0] == 200
+            seeded_profile = pipe_title_seed[1]["profile"]
+            unchanged_browser_form = {
+                **seeded_profile,
+                "experience_text": "Engineer | Research | Example Org | 2020–2023 | Leeds\r\n- Built distributed research tooling.",
+                "project_text": "Core | Ledger | Maintainer | 2022 | Leeds\n- Open-source settlement library.",
+                "education_text": "MSc | Computing | University of Leeds | 2018–2020 | Leeds",
+            }
+            status, unchanged_saved, _ = call(port, "POST", "/api/profile", unchanged_browser_form, cookie=cookie)
+            assert status == 200, unchanged_saved
+            unchanged_exp = unchanged_saved["profile"]["experiences"][0]
+            assert (unchanged_exp["title"], unchanged_exp["subtitle"], unchanged_exp["dates"], unchanged_exp["location"]) == (
+                "Engineer | Research",
+                "Example Org",
+                "2020–2023",
+                "Leeds",
+            ), unchanged_exp
+            assert unchanged_saved["profile"]["projects"][0]["title"] == "Core | Ledger"
+            assert unchanged_saved["profile"]["projects"][0]["location"] == "Leeds"
+            assert unchanged_saved["profile"]["education"][0]["title"] == "MSc | Computing"
+            assert unchanged_saved["profile"]["education"][0]["location"] == "Leeds"
+
+            # B2(b): Genuinely edited `experience_text` updates records even when stale array is present.
+            edited_form = {
+                **unchanged_saved["profile"],
+                "experience_text": "Staff Engineer | Example Org | 2023–Present | Leeds\n- Led platform reliability.",
+            }
+            status, genuinely_edited, _ = call(port, "POST", "/api/profile", edited_form, cookie=cookie)
+            assert status == 200, genuinely_edited
+            assert genuinely_edited["profile"]["experiences"][0]["title"] == "Staff Engineer"
+            assert genuinely_edited["profile"]["experiences"][0]["location"] == "Leeds"
+
+            # B2(c): Cleared `""` clears records to `[]` even when stale array is present.
+            cleared_form = {
+                **genuinely_edited["profile"],
+                "experience_text": "",
+                "project_text": "",
+                "education_text": "",
+            }
+            status, cleared_saved, _ = call(port, "POST", "/api/profile", cleared_form, cookie=cookie)
+            assert status == 200, cleared_saved
+            assert cleared_saved["profile"]["experiences"] == []
+            assert cleared_saved["profile"]["projects"] == []
+            assert cleared_saved["profile"]["education"] == []
+
+            # B2(d): `null` (`None`) falls back to the supplied array.
+            null_text_payload = {
+                "name": "Jane London",
+                "experiences": [{"title": "Fallback Role", "subtitle": "Example Org", "dates": "2024", "location": "Leeds", "bullets": []}],
+                "experience_text": None,
+            }
+            status, null_fallback, _ = call(port, "POST", "/api/profile", null_text_payload, cookie=cookie)
+            assert status == 200, null_fallback
+            assert len(null_fallback["profile"]["experiences"]) == 1
+            assert null_fallback["profile"]["experiences"][0]["title"] == "Fallback Role"
+
+            # B2(e): Non-string `*_text` (such as `42`) returns HTTP 400 without clearing saved records.
+            for bad_key, bad_val in (("experience_text", 42), ("project_text", 42), ("education_text", ["not-a-string"])):
+                status, bad_resp, _ = call(
+                    port,
+                    "POST",
+                    "/api/profile",
+                    {**null_fallback["profile"], bad_key: bad_val},
+                    cookie=cookie,
+                )
+                assert status == 400 and "error" in bad_resp, (bad_key, status, bad_resp)
+            status, intact_after_400, _ = call(port, "GET", "/api/profile", cookie=cookie)
+            assert status == 200 and intact_after_400["experiences"][0]["title"] == "Fallback Role"
+
+            # B5(1): Non-object JSON bodies (`[]` and `null`) return HTTP 400 (never 500) and create no stray workspaces.
+            ws_count_before = len(list(app.WORKSPACES_ROOT.iterdir()))
+            for bad_raw in ("[]", "null"):
+                for route in ("/api/import-text", "/api/upload", "/api/cv", "/api/profile"):
+                    status, err_payload, err_cookie = call_raw(port, "POST", route, bad_raw)
+                    assert status == 400 and "error" in err_payload, (route, bad_raw, status, err_payload)
+                    assert err_cookie == "", (route, bad_raw, err_cookie)
+            assert len(list(app.WORKSPACES_ROOT.iterdir())) == ws_count_before
+
+            # B5(2): 250-letter + `.txt` filenames succeed with HTTP 200 and stay well within OS NAME_MAX.
+            long_name = ("a" * 250) + ".txt"
+            status, long_upload, _ = call(port, "POST", "/api/upload", {"name": long_name, "content": encoded_cv}, cookie=cookie)
+            assert status == 200, long_upload
+            assert long_upload["profile"]["uploaded_file"].endswith(".txt")
+            assert len(long_upload["profile"]["uploaded_file"].encode("utf-8")) <= 120
+            status, long_cv_alias, _ = call(port, "POST", "/api/cv", {"name": long_name, "content": encoded_cv}, cookie=cookie)
+            assert status == 200, long_cv_alias
+            status, long_import, _ = call(port, "POST", "/api/import-text", {"text": markdown_cv, "filename": long_name}, cookie=cookie)
+            assert status == 200, long_import
+            for stored in app.WORKSPACES_ROOT.rglob("*.txt"):
+                assert len(stored.name.encode("utf-8")) < 255, stored.name
 
             status, second_profile, second_cookie = call(port, "GET", "/api/profile")
             assert status == 200 and second_profile["name"] == "" and second_profile["email"] == ""

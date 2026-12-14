@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -61,6 +62,9 @@ TEXT_CASES = [
     ("Prof. honorific name", "Prof. François Müller\nGeneva, Switzerland\n", "Prof. François Müller", "Geneva, Switzerland"),
     ("three-word name below CV heading", "CV\nJorge Luis González\nMadrid, Spain\n", "Jorge Luis González", "Madrid, Spain"),
     ("three-word name below Resume heading", "Resume\nMaría José López\nMadrid, Spain\n", "María José López", "Madrid, Spain"),
+    ("personal name containing a city word (Jane London)", "Jane London\njane.london@example.com\nLeeds, United Kingdom\n\nWork Experience\nAnalyst | Acme | 2020 - 2023 | Frankfurt", "Jane London", "Leeds, United Kingdom"),
+    ("inline contact header with Jane London", "Jane London | jane@example.com | +44 20 7946 0958 | Leeds\n", "Jane London", "Leeds"),
+    ("mixed-case labelled name with uppercase surname", "Name: Anna Maria LIU\nLocation: Bonn, Germany\n", "Anna Maria LIU", "Bonn, Germany"),
 ]
 
 NO_NAME_CASES = [
@@ -68,6 +72,7 @@ NO_NAME_CASES = [
     ("job title only", "Senior Data Scientist\nFrankfurt, Germany\n\nExperience\nAnalyst | Acme | 2020 - 2023"),
     ("letter-spaced PROFILE heading", "P R O F I L E\nExperience\nAnalyst | Acme | 2020 - 2023"),
     ("letter-spaced CV and SUMMARY headings", "C V\nS U M M A R Y\nS K I L L S\nPython, SQL"),
+    ("standalone place line only", "London, United Kingdom\n\nWork Experience\nAnalyst | Acme | 2020 - 2023"),
 ]
 
 EXPERIENCE_CASES = [
@@ -162,6 +167,33 @@ EXPERIENCE_CASES = [
         2,
         2,
     ),
+    (
+        "bullet containing a date range stays a bullet rather than splitting into a second job",
+        "Jane London\n\nWork Experience\n"
+        "Engineer | Example Org | 2022 – Present\n"
+        "• Ran Jan 2023 to Mar 2024 migration\n"
+        "• Built payment services.\n",
+        "Engineer",
+        "2022 – Present",
+        "Example Org",
+        2,
+        1,
+    ),
+    (
+        "wrapped achievement line before date-only boundary is not stolen as role 2 header",
+        "Jane London\n\nWork Experience\n"
+        "Engineer | Example Org | 2022 – Present\n"
+        "• Shipped event pipelines across core teams\n"
+        "Improved adoption across the core stack\n"
+        "03/2019 – 01/2022\n"
+        "Senior Analyst | Other Org\n"
+        "• Built reporting tools.\n",
+        "Engineer",
+        "2022 – Present",
+        "Example Org",
+        1,
+        2,
+    ),
 ]
 
 LANGUAGE_CASES = [
@@ -190,6 +222,11 @@ LANGUAGE_CASES = [
         "multi-item languages separated by pipes and bullets with CEFR levels",
         "Jorge González\n\nSpoken Languages\nSpanish — Native | English — C1 • German — B2\n",
         ["Spanish — native", "English — C1", "German — B2"],
+    ),
+    (
+        "pasted pipe language table with Language | Speaking | Writing header",
+        "Jane London\n\nLanguage | Speaking | Writing\nEnglish | C1 | B2\nFrench | C2 | C1\n",
+        ["English — C1", "French — C2"],
     ),
 ]
 
@@ -412,6 +449,99 @@ def check_two_column_pdf(app, temp_dir: Path, failures: list[str]) -> None:
     if app._parse_pdftotext_bbox_xml("") != "" or app._parse_pdftotext_bbox_xml("<html><body><doc><page width='595' height='842'/></doc></body></html>") != "":
         failures.append("empty bbox XML should return empty string to trigger clean pdftotext UTF-8 fallback")
 
+    # NB3: Invalid/incomplete/non-finite PDF word bounding boxes must fall back cleanly instead of defaulting to 0.0.
+    for bad_word_attrs in (
+        "xMin='10' yMin='20' xMax='50'",  # missing yMax
+        "xMin='nan' yMin='20' xMax='50' yMax='30'",
+        "xMin='10' yMin='20' xMax='inf' yMax='30'",
+        "xMin='80' yMin='20' xMax='50' yMax='30'",  # inverted box
+    ):
+        bad_xml = f"<html><body><doc><page width='595' height='842'><flow><block><line><word {bad_word_attrs}>Jane</word></line></block></flow></page></doc></body></html>"
+        if app._parse_pdftotext_bbox_xml(bad_xml) != "":
+            failures.append(f"invalid bbox XML ({bad_word_attrs}) should return '' for clean fallback")
+
+    # B4(1): 3 aligned rows per column ("Technical Skills" on left; "Work Experience", job header, dates on right)
+    # must NOT misclassify the right-hand work column as a date rail or return zero roles.
+    three_row_typ = temp_dir / "three_row_columns.typ"
+    three_row_pdf = temp_dir / "three_row_columns.pdf"
+    three_row_typ.write_text(
+        """#set page(paper: "a4", margin: (x: 18mm, y: 16mm))
+#set text(font: "DejaVu Sans", size: 9.5pt)
+
+#text(size: 16pt, weight: "bold")[Jane London] \\
+jane.london\\@example.com | Leeds, UK
+#v(10pt)
+
+#grid(
+  columns: (170pt, 1fr),
+  gutter: 24pt,
+  [
+    *Technical Skills* \\
+    Python, FastAPI \\
+    PostgreSQL, Docker
+  ],
+  [
+    *Work Experience* \\
+    Software Engineer | Example Org \\
+    Jan 2021 – Present
+  ],
+)
+""",
+        encoding="utf-8",
+    )
+    ok3, err3 = app.compile_typst(three_row_typ, three_row_pdf)
+    if not ok3:
+        failures.append(f"3-row two-column PDF compile failed: {err3}")
+    else:
+        prof3 = app.parse_profile(app.extract_text(three_row_pdf))
+        if len(prof3["experiences"]) != 1:
+            failures.append(f"3-row two-column PDF roles expected 1, got {prof3['experiences']!r}")
+        else:
+            role3 = prof3["experiences"][0]
+            if (role3["title"], role3["subtitle"], role3["dates"]) != ("Software Engineer", "Example Org", "Jan 2021 – Present"):
+                failures.append(f"3-row two-column PDF role mismatch: {role3!r}")
+        for expected_skill in ("Python", "FastAPI", "PostgreSQL", "Docker"):
+            if expected_skill not in prof3["skills"]:
+                failures.append(f"3-row two-column PDF missing skill {expected_skill!r}: {prof3['skills']!r}")
+
+    # B4(2): Rendered 5-row Language + Proficiency table must keep each row paired rather than splitting columns.
+    five_row_lang_typ = temp_dir / "five_row_languages.typ"
+    five_row_lang_pdf = temp_dir / "five_row_languages.pdf"
+    five_row_lang_typ.write_text(
+        """#set page(paper: "a4", margin: (x: 18mm, y: 16mm))
+#set text(font: "DejaVu Sans", size: 9.5pt)
+
+#text(size: 16pt, weight: "bold")[Jane London] \\
+jane.london\\@example.com | Leeds, UK
+
+#v(10pt)
+*Work Experience* \\
+Software Engineer | Example Org | 2021 – Present \\
+• Built distributed payment services in Python.
+
+#v(10pt)
+*Languages*
+#grid(
+  columns: (130pt, 170pt),
+  row-gutter: 6pt,
+  [*Language*], [*Proficiency*],
+  [English], [Native],
+  [German], [Fluent],
+  [French], [Professional working],
+  [Spanish], [Basic],
+)
+""",
+        encoding="utf-8",
+    )
+    ok4, err4 = app.compile_typst(five_row_lang_typ, five_row_lang_pdf)
+    if not ok4:
+        failures.append(f"5-row language table PDF compile failed: {err4}")
+    else:
+        prof4 = app.parse_profile(app.extract_text(five_row_lang_pdf))
+        expected_langs = ["English — native", "German — fluent", "French — professional working", "Spanish — basic"]
+        if prof4["languages"] != expected_langs:
+            failures.append(f"5-row language table PDF languages: got {prof4['languages']!r}, expected {expected_langs!r}")
+
 
 def check_compact_inline_pipe_and_markdown_cvs(app, failures: list[str]) -> None:
     compact_cv = (
@@ -489,6 +619,45 @@ Spanish (Native) · English (Fluent)
     if "FastAPI" not in md_parsed["skills"] or any("#" in s or "*" in s or "`" in s for s in md_parsed["skills"]):
         failures.append(f"markdown CV skills not cleaned: {md_parsed['skills']!r}")
 
+    # B6: Linear O(n) execution of `normalize_cv_text` on 20,000+ horizontal spaces around/before `|`.
+    adversarial_spaces = (
+        "Jane London\n"
+        + "Senior Engineer" + (" " * 25000) + "|" + (" " * 25000) + "Example Org" + (" " * 25000) + "Leeds\n"
+    )
+    t0 = time.perf_counter()
+    norm_adv = app.normalize_cv_text(adversarial_spaces)
+    elapsed = time.perf_counter() - t0
+    if elapsed >= 0.1:
+        failures.append(f"normalize_cv_text quadratic backtracking regression: took {elapsed:.3f}s (>= 0.1s)")
+    if "Senior Engineer | Example Org Leeds" not in norm_adv:
+        failures.append(f"normalize_cv_text corrupted long-whitespace pipe line: {norm_adv!r}")
+
+    # NB1 & NB2 & NB4: Work Experience cities must not leak into profile location; Academic Qualifications stops
+    # work experience; anchored date endpoints reject `112/2020 – 03/2022`; parenthesized labelled phone extracts cleanly.
+    edge_cv = (
+        "Name: Anna Maria LIU\n"
+        "Phone: (020) 7946 0958\n"
+        "anna.liu@example.com\n\n"
+        "Work Experience\n"
+        "Software Engineer | Mainhatten Systems | 03/2021 – Present | Frankfurt\n"
+        "• Processed batch 112/2020 – 03/2022 ledger records.\n\n"
+        "Academic Qualifications\n"
+        "MSc Computer Science | University of Bonn | 2018 – 2020 | Bonn\n"
+    )
+    edge_parsed = app.parse_profile(edge_cv)
+    if edge_parsed["name"] != "Anna Maria LIU":
+        failures.append(f"labelled mixed-case name mismatch: {edge_parsed['name']!r}")
+    if edge_parsed["phone"] != "(020) 7946 0958":
+        failures.append(f"labelled parenthesized phone mismatch: {edge_parsed['phone']!r}")
+    if edge_parsed["location"] != "":
+        failures.append(f"profile location leaked from Work Experience / Education: {edge_parsed['location']!r}")
+    if len(edge_parsed["experiences"]) != 1:
+        failures.append(f"Academic Qualifications or 112/2020 leaked into experiences: {edge_parsed['experiences']!r}")
+    if len(edge_parsed["education"]) != 1 or edge_parsed["education"][0]["subtitle"] != "University of Bonn":
+        failures.append(f"Academic Qualifications education mismatch: {edge_parsed['education']!r}")
+    if app.DATE_PATTERN.search("112/2020 – 03/2022") is not None:
+        failures.append("DATE_PATTERN matched partial start month inside '112/2020 – 03/2022'")
+
 
 def check_hard_text_fixtures(app, failures: list[str]) -> None:
     hard_dir = ROOT / "tests" / "fixtures" / "hard"
@@ -511,12 +680,27 @@ def check_hard_text_fixtures(app, failures: list[str]) -> None:
 def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None:
     docx_path = temp_dir / "tab_break_fixture.docx"
     document_xml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+            xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+            xmlns:v="urn:schemas-microsoft-com:vml">
   <w:body>
     <w:p>
-      <w:r><w:t>Jorge González</w:t><w:tab/><w:t>jorge.gonzalez@example.com</w:t><w:tab/><w:t>Madrid, Spain</w:t></w:r>
+      <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/><w:tab w:val="right" w:pos="9000"/></w:tabs></w:pPr>
+      <w:r><w:t>Jorge González</w:t><w:tab/><w:t>jorge.gonzalez@example.com</w:t></w:r>
+      <w:r>
+        <mc:AlternateContent>
+          <mc:Choice Requires="wps">
+            <w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t>Madrid, Spain</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing>
+          </mc:Choice>
+          <mc:Fallback>
+            <w:pict><v:textbox><w:txbxContent><w:p><w:r><w:t>Madrid, Spain</w:t></w:r></w:p></w:txbxContent></v:textbox></w:pict>
+          </mc:Fallback>
+        </mc:AlternateContent>
+      </w:r>
     </w:p>
     <w:p>
+      <w:pPr><w:tabs><w:tab w:val="left" w:pos="1440"/></w:tabs></w:pPr>
       <w:r>
         <w:t>Work Experience</w:t><w:br/>
         <w:t>Senior Backend Engineer</w:t><w:tab/><w:t>FinTech Iberia</w:t><w:tab/><w:t>Jan 2020 – Mar 2023</w:t><w:br/>
@@ -530,6 +714,8 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
     extracted = app.extract_text(docx_path)
     if "\t" not in extracted or "\n" not in extracted or "Jorge Gonzálezjorge" in extracted:
         failures.append(f".docx <w:tab/> or <w:br/> lost during extraction: {extracted!r}")
+    if extracted.splitlines()[0].startswith("\t") or extracted.count("Madrid, Spain") != 1:
+        failures.append(f".docx <w:pPr><w:tabs> leaked or nested textbox duplicated: {extracted!r}")
     parsed = app.parse_profile(extracted)
     if parsed["name"] != "Jorge González" or parsed["email"] != "jorge.gonzalez@example.com" or parsed["location"] != "Madrid, Spain":
         failures.append(f".docx parsed header mismatch: {parsed!r}")
@@ -537,35 +723,86 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
         failures.append(f".docx parsed experience mismatch: {parsed['experiences']!r}")
 
 
-def check_ai_network_guard(app, failures: list[str]) -> None:
+def check_ai_network_guard(app, temp_dir: Path, failures: list[str]) -> None:
+    import builtins
     import ai_reader
 
     saved_env = {k: os.environ.get(k) for k in ("FIELD_NOTES_AI", "TYPESAFE_API_KEY", "FIELD_NOTES_AI_ENV")}
     original_urlopen = urllib.request.urlopen
+    original_open = builtins.open
 
     def forbidden_urlopen(*_args, **_kwargs):
         raise AssertionError("Outbound network call attempted while AI is disabled or missing API key!")
 
+    dotenv_file = temp_dir / "populated_ai.env"
+    dotenv_file.write_text('TYPESAFE_API_KEY="dotenv-populated-secret"\n', encoding="utf-8")
+
     sample_cv = "Jorge González\njorge.gonzalez@example.com\nMadrid, Spain\n\nWork Experience\nSoftware Engineer | FinTech Iberia | 2020 - 2023\n• Built payment APIs.\n"
     urllib.request.urlopen = forbidden_urlopen
     try:
-        for ai_flag, api_key_val in (("0", "present-but-disabled-key"), ("", "present-but-unset-flag"), ("1", "")):
+        # 1. Explicit `FIELD_NOTES_AI_ENV` works ONLY when `TYPESAFE_API_KEY` is not set in `os.environ`.
+        os.environ["FIELD_NOTES_AI"] = "1"
+        os.environ.pop("TYPESAFE_API_KEY", None)
+        os.environ["FIELD_NOTES_AI_ENV"] = str(dotenv_file)
+        if ai_reader.api_key() != "dotenv-populated-secret" or not ai_reader.enabled():
+            failures.append("explicit FIELD_NOTES_AI_ENV failed when TYPESAFE_API_KEY was unset")
+
+        # 2. B1 exact scenarios:
+        #    (a) FIELD_NOTES_AI=1, TYPESAFE_API_KEY="", FIELD_NOTES_AI_ENV unset
+        #    (b) FIELD_NOTES_AI=1, TYPESAFE_API_KEY="", FIELD_NOTES_AI_ENV pointing to populated dotenv file (explicit empty overrides!)
+        #    (c) FIELD_NOTES_AI=1, TYPESAFE_API_KEY unset, FIELD_NOTES_AI_ENV unset (no implicit /root/.hermes/.env fallback!)
+        #    (d) FIELD_NOTES_AI=0 or "", even with key or dotenv present
+        guard_cases = (
+            ("1", "", None),
+            ("1", "   ", str(dotenv_file)),
+            ("1", None, None),
+            ("0", "present-but-disabled-key", str(dotenv_file)),
+            ("", "present-but-unset-flag", str(dotenv_file)),
+        )
+        for ai_flag, api_key_val, env_path in guard_cases:
             os.environ["FIELD_NOTES_AI"] = ai_flag
-            os.environ["TYPESAFE_API_KEY"] = api_key_val
-            os.environ["FIELD_NOTES_AI_ENV"] = "/nonexistent-field-notes-env"
-            profile, notes = app.ai_hybrid_profile(sample_cv, "sample.txt", "network-guard-token")
-            if profile["name"] != "Jorge González" or not profile["experiences"]:
-                failures.append(f"AI guard fallback corrupted profile ({ai_flag!r}, {api_key_val!r}): {profile!r}")
-            if "ai disabled" not in notes:
-                failures.append(f"AI guard expected ['ai disabled'] note ({ai_flag!r}, {api_key_val!r}), got {notes!r}")
+            if api_key_val is None:
+                os.environ.pop("TYPESAFE_API_KEY", None)
+            else:
+                os.environ["TYPESAFE_API_KEY"] = api_key_val
+            if env_path is None:
+                os.environ.pop("FIELD_NOTES_AI_ENV", None)
+            else:
+                os.environ["FIELD_NOTES_AI_ENV"] = env_path
+
+            if ai_reader.enabled() is not False:
+                failures.append(f"ai_reader.enabled() returned True for ({ai_flag!r}, {api_key_val!r}, {env_path!r})")
+
+            # When FIELD_NOTES_AI is off, credentials/dotenv must not even be opened before checking `enabled()`.
+            if ai_flag in {"0", ""} and env_path:
+                def guard_dotenv_open(file, *args, **kwargs):
+                    if str(file) == str(dotenv_file):
+                        raise AssertionError("Dotenv file was read while FIELD_NOTES_AI was disabled!")
+                    return original_open(file, *args, **kwargs)
+
+                builtins.open = guard_dotenv_open
             try:
-                ai_reader._ask("Pick one", {"a": "option a", "none": "none"}, {"x": 1})
-                failures.append(f"ai_reader._ask() did not raise Unavailable when disabled ({ai_flag!r}, {api_key_val!r})")
-            except ai_reader.Unavailable:
-                pass
+                profile, notes = app.ai_hybrid_profile(sample_cv, "sample.txt", "network-guard-token")
+                if profile["name"] != "Jorge González" or not profile["experiences"]:
+                    failures.append(f"AI guard fallback corrupted profile ({ai_flag!r}, {api_key_val!r}): {profile!r}")
+                if "ai disabled" not in notes:
+                    failures.append(f"AI guard expected ['ai disabled'] note ({ai_flag!r}, {api_key_val!r}), got {notes!r}")
+                for fn_label, call_fn in (
+                    ("_post", lambda: ai_reader._post({"line": "Jorge"}, key="caller-supplied-key")),
+                    ("_ask", lambda: ai_reader._ask("Pick one", {"a": "option a", "none": "none"}, {"x": 1}, key="caller-supplied-key")),
+                    ("classify", lambda: ai_reader.classify(["Jorge González", "Engineer | Acme | 2020 - 2023"], key="caller-supplied-key")),
+                ):
+                    try:
+                        call_fn()
+                        failures.append(f"ai_reader.{fn_label}() did not raise Unavailable for ({ai_flag!r}, {api_key_val!r}, {env_path!r})")
+                    except ai_reader.Unavailable:
+                        pass
+            finally:
+                builtins.open = original_open
     except AssertionError as error:
         failures.append(str(error))
     finally:
+        builtins.open = original_open
         urllib.request.urlopen = original_urlopen
         for key, value in saved_env.items():
             if value is None:
@@ -614,6 +851,17 @@ def main() -> None:
                     "Backend Engineer", "Norte Digital S.L.", "05/2018 - 12/2020", "Barcelona", 1
                 ):
                     failures.append(f"{label} role 2 mismatch: {second!r}")
+            if label == "bullet containing a date range stays a bullet rather than splitting into a second job":
+                if first["bullets"] != ["Ran Jan 2023 to Mar 2024 migration", "Built payment services."]:
+                    failures.append(f"{label} bullets mismatch: {first['bullets']!r}")
+            if label == "wrapped achievement line before date-only boundary is not stolen as role 2 header" and len(records) == 2:
+                if "Improved adoption across the core stack" not in first["bullets"][0]:
+                    failures.append(f"{label} role 1 lost wrapped achievement: {first['bullets']!r}")
+                second = records[1]
+                if (second["title"], second["subtitle"], second["dates"], second["bullets"]) != (
+                    "Senior Analyst", "Other Org", "03/2019 – 01/2022", ["Built reporting tools."]
+                ):
+                    failures.append(f"{label} role 2 mismatch: {second!r}")
 
         ai_title, ai_org = ai_cannot_reverse_a_sound_role(app)
         if (ai_title, ai_org) != ("Data Scientist", "Acme Energy Ltd."):
@@ -626,9 +874,15 @@ def main() -> None:
 
         samples = sorted((ROOT / "template_samples" / "pdfs").glob("*.pdf"))
         for sample in samples:
-            name = app.parsed_name(app.cv_lines(app.extract_text(sample)))
+            sample_lines = app.cv_lines(app.extract_text(sample))
+            name = app.parsed_name(sample_lines)
+            location = app.parsed_location(sample_lines)
             if not name:
                 failures.append(f"{sample.name}: no name found in the rendered sample CV")
+            if sample.name == "ridgeline.pdf" and location != "Bonn, Germany":
+                failures.append(f"ridgeline.pdf location regression: got {location!r}, expected 'Bonn, Germany'")
+            elif location != "Bonn, Germany":
+                failures.append(f"{sample.name}: got location={location!r}, expected 'Bonn, Germany'")
 
         fixtures = fixture_pdfs(app, temp_dir)
         for fixture in fixtures:
@@ -646,7 +900,7 @@ def main() -> None:
         check_compact_inline_pipe_and_markdown_cvs(app, failures)
         check_hard_text_fixtures(app, failures)
         check_docx_tabs_and_breaks(app, temp_dir, failures)
-        check_ai_network_guard(app, failures)
+        check_ai_network_guard(app, temp_dir, failures)
 
     if failures:
         print("Field Notes extraction test FAILED")

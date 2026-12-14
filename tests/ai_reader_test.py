@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -93,9 +94,18 @@ def main() -> None:
     targets = args or (REAL
                        + sorted((ROOT / "template_samples" / "pdfs").glob("*.pdf"))
                        + sorted((ROOT / "tests" / "fixtures" / "hard").glob("*.txt")))
-    for path in targets:
-        if path.exists():
-            run(path)
+    with tempfile.TemporaryDirectory(prefix="field-notes-ai-reader-") as temporary:
+        temp_root = Path(temporary) / "local_data"
+        app.DATA_ROOT = temp_root
+        app.WORKSPACES_ROOT = temp_root / "workspaces"
+        app.UPLOADS = temp_root / "uploads"
+        app.DOCUMENTS = temp_root / "documents"
+        app.PROFILE_FILE = temp_root / "profile.json"
+        app.JOB_CACHE_FILE = temp_root / "job_matches.json"
+        app.ensure_data_directories()
+        for path in targets:
+            if path.exists():
+                run(path)
     summary()
 
 

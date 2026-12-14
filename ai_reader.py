@@ -29,7 +29,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 ENDPOINT = "https://api.typesafe.ai/v1/systemone"
 MODEL = "jev-latest"
-DEFAULT_ENV_FILE = "/root/.hermes/.env"
 MAX_LINES = 160          # a bound on cost per CV; longer CVs are cut, not paid for
 WORKERS = 8
 TIMEOUT = 40
@@ -77,23 +76,33 @@ class Unavailable(RuntimeError):
     """Jev could not be reached or refused the request; callers fall back to the rules."""
 
 
+def _flag_enabled() -> bool:
+    return os.environ.get("FIELD_NOTES_AI", "").strip().lower() in {"1", "true", "on", "yes"}
+
+
 def api_key() -> str:
-    key = os.environ.get("TYPESAFE_API_KEY", "").strip()
-    if key:
-        return key
-    path = os.environ.get("FIELD_NOTES_AI_ENV", DEFAULT_ENV_FILE)
+    if "TYPESAFE_API_KEY" in os.environ:
+        return os.environ["TYPESAFE_API_KEY"].strip()
+    path = os.environ.get("FIELD_NOTES_AI_ENV", "").strip()
+    if not path:
+        return ""
     try:
-        for line in open(path, encoding="utf-8", errors="ignore"):
-            if line.strip().startswith("TYPESAFE_API_KEY="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
+        with open(path, encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped.startswith("export "):
+                    stripped = stripped[7:].strip()
+                if stripped.startswith("TYPESAFE_API_KEY="):
+                    return stripped.split("=", 1)[1].strip().strip('"').strip("'")
     except OSError:
         return ""
     return ""
 
 
 def enabled(key: str | None = None) -> bool:
-    flag = os.environ.get("FIELD_NOTES_AI", "").strip().lower()
-    if flag not in {"1", "true", "on", "yes"}:
+    if not _flag_enabled():
         return False
     resolved = (key if key is not None else api_key()).strip()
     return bool(resolved)
@@ -117,7 +126,7 @@ def split_heading_line(line: str) -> tuple[str, str] | None:
 
 def _post(state: dict, key: str, questions: dict | None = None) -> dict:
     resolved_key = (key or "").strip()
-    if not resolved_key or not enabled(resolved_key):
+    if not enabled() or not resolved_key:
         raise Unavailable("AI reader is disabled or missing TypeSafe API key")
     body = json.dumps({"state": state, "model": MODEL, "questions": questions or _QUESTION}).encode()
     request = urllib.request.Request(
@@ -146,6 +155,8 @@ def _post(state: dict, key: str, questions: dict | None = None) -> dict:
 
 
 def classify_line(text: str, above: str, below: str, key: str) -> tuple[str, float]:
+    if not enabled():
+        raise Unavailable("AI reader is disabled or missing TypeSafe API key")
     with _cache_lock:
         hit = _cache.get(text)
     if hit:
@@ -186,10 +197,12 @@ def merge_units(lines: list[str]) -> list[str]:
 
 def classify(lines: list[str], key: str | None = None) -> list[dict]:
     """Label every unit. Raises :class:`Unavailable` if too much of it failed."""
-    lines = merge_units(lines)
+    if not enabled():
+        raise Unavailable("FIELD_NOTES_AI is disabled or missing TypeSafe API key")
     resolved_key = (key if key is not None else api_key()).strip()
-    if not resolved_key or not enabled(resolved_key):
-        raise Unavailable("no TypeSafe API key" if not resolved_key else "FIELD_NOTES_AI is disabled")
+    if not resolved_key:
+        raise Unavailable("no TypeSafe API key")
+    lines = merge_units(lines)
     key = resolved_key
     todo = [index for index, line in enumerate(lines[:MAX_LINES]) if line.strip()]
     if not todo:
@@ -215,9 +228,11 @@ def classify(lines: list[str], key: str | None = None) -> list[dict]:
 
 def _ask(instructions: str, criteria: dict, state, key: str | None = None) -> tuple[str, float]:
     """One bounded Choice question. Returns (chosen option key, confidence)."""
+    if not enabled():
+        raise Unavailable("FIELD_NOTES_AI is disabled or missing TypeSafe API key")
     resolved_key = (key if key is not None else api_key()).strip()
-    if not resolved_key or not enabled(resolved_key):
-        raise Unavailable("no TypeSafe API key" if not resolved_key else "FIELD_NOTES_AI is disabled")
+    if not resolved_key:
+        raise Unavailable("no TypeSafe API key")
     payload = _post(state, resolved_key, {"line_type": {"type": "choice", "instructions": instructions, "criteria": criteria}})
     answer = payload["answers"]["line_type"]
     return str(answer["choice"]), float(answer.get("confidence", 0.0))
