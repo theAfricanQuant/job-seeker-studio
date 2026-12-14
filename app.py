@@ -252,19 +252,97 @@ def _split_record_header_fields(fields: list[str]) -> tuple[str, str, str, str]:
     return " | ".join(fields[:-3]), fields[-3], fields[-2], fields[-1]
 
 
+def _canonical_pipe_line(value: str) -> str:
+    return " | ".join(part.strip() for part in value.split("|"))
+
+
+def _parse_edited_header_against_existing(header_line: str, existing: dict) -> tuple[str, str, str, str] | None:
+    """Anchor-match single-slot edits against an existing 4-slot record header before generic pipe splitting."""
+    t0 = str(existing.get("title", "")).strip()
+    o0 = str(existing.get("subtitle", existing.get("company", existing.get("organization", "")))).strip()
+    d0 = str(existing.get("dates", "")).strip()
+    l0 = str(existing.get("location", "")).strip()
+
+    tc = _canonical_pipe_line(t0) if t0 else ""
+    oc = _canonical_pipe_line(o0) if o0 else ""
+    dc = _canonical_pipe_line(d0) if d0 else ""
+    lc = _canonical_pipe_line(l0) if l0 else ""
+
+    header = _canonical_pipe_line(header_line.strip())
+    full_existing = f"{tc} | {oc} | {dc} | {lc}"
+
+    if header == full_existing or (not lc and dc and header == f"{tc} | {oc} | {dc}"):
+        return (t0, o0, d0, l0)
+
+    # 1. Location edited (t0, o0, d0 unchanged)
+    if tc and oc and (dc or " |  | " in f"{tc} | {oc} | {dc} | "):
+        prefix = f"{tc} | {oc} | {dc} | "
+        if header.startswith(prefix):
+            return (t0, o0, d0, header[len(prefix):].strip())
+        if lc and dc and header == f"{tc} | {oc} | {dc}":
+            return (t0, o0, d0, "")
+
+    # 2. Dates edited (t0, o0, l0 unchanged)
+    if tc and oc:
+        prefix = f"{tc} | {oc} | "
+        if lc:
+            suffix = f" | {lc}"
+            if header.startswith(prefix) and header.endswith(suffix) and len(prefix) <= len(header) - len(suffix):
+                middle = header[len(prefix):len(header) - len(suffix)].strip()
+                if not (dc and middle.endswith(f" | {dc}")):
+                    return (t0, o0, middle, l0)
+        else:
+            if header.startswith(prefix) and header.endswith(" | ") and len(prefix) <= len(header) - 3:
+                middle = header[len(prefix):len(header) - 3].strip()
+                if "|" not in middle:
+                    return (t0, o0, middle, "")
+            elif header.startswith(prefix):
+                middle = header[len(prefix):].strip()
+                if "|" not in middle:
+                    return (t0, o0, middle, "")
+
+    # 3. Organization edited (t0, d0, l0 unchanged)
+    if tc and (dc or lc):
+        prefix = f"{tc} | "
+        suffixes = (f" | {dc} | {lc}",) if lc else (f" | {dc} | ", f" | {dc}")
+        for suffix in suffixes:
+            if header.startswith(prefix) and header.endswith(suffix) and len(prefix) <= len(header) - len(suffix):
+                middle = header[len(prefix):len(header) - len(suffix)].strip()
+                if not (oc and middle.endswith(f" | {oc}") and "|" not in tc):
+                    return (t0, middle, d0, l0)
+
+    # 4. Title edited (o0, d0, l0 unchanged)
+    if oc and (dc or lc):
+        suffixes = (f" | {oc} | {dc} | {lc}",) if lc else (f" | {oc} | {dc} | ", f" | {oc} | {dc}")
+        for suffix in suffixes:
+            if header.endswith(suffix) and len(header) >= len(suffix):
+                prefix_val = header[:len(header) - len(suffix)].strip()
+                if prefix_val:
+                    return (prefix_val, o0, d0, l0)
+
+    return None
+
+
 def _match_existing_record_header(
     fields: list[str],
     existing: list[dict],
     used_indices: set[int],
+    header_line: str | None = None,
 ) -> tuple[tuple[str, str, str, str], int] | None:
     candidate_indices = [idx for idx in range(len(existing)) if idx not in used_indices] + [
         idx for idx in range(len(existing)) if idx in used_indices
     ]
+    raw_header = header_line if header_line is not None else " | ".join(fields)
     for idx in candidate_indices:
         rec = existing[idx]
         rec_fields = [part.strip() for part in _format_record_header(rec).split("|")]
         if fields == rec_fields or (not rec.get("location") and rec_fields and rec_fields[-1] == "" and fields == rec_fields[:-1]):
             return (rec["title"], rec["subtitle"], rec["dates"], rec["location"]), idx
+
+    for idx in candidate_indices:
+        anchored = _parse_edited_header_against_existing(raw_header, existing[idx])
+        if anchored is not None:
+            return anchored, idx
 
     for idx in candidate_indices:
         rec = existing[idx]
@@ -352,7 +430,7 @@ def _resolve_profile_records(
                     if not lines:
                         continue
                     fields = [field.strip() for field in lines[0].split("|")]
-                    matched = _match_existing_record_header(fields, existing, used_indices)
+                    matched = _match_existing_record_header(fields, existing, used_indices, header_line=lines[0])
                     if matched is not None:
                         (title, subtitle, dates, location), matched_idx = matched
                         used_indices.add(matched_idx)
@@ -1839,17 +1917,35 @@ def institution_below(section: list[str], start: int) -> tuple[str, str]:
 
 
 _CAMEL_BRAND_START_RE = re.compile(r"^[a-z]+[A-Z]\w*")
+_TRAILING_ABBREV_RE = re.compile(
+    r"(?:"
+    r"(?-i:(?<![A-Za-z])[A-Z]\.)"
+    r"|(?<![A-Za-z])(?:e\.g|i\.e|u\.s|u\.k|u\.s\.a|s\.l|s\.a|a\.g|b\.v|n\.v|l\.p|ph\.d|m\.sc|b\.sc)\."
+    r"|\b(?:Inc|Ltd|Corp|Co|GmbH|LLC|PLC|LLP|LP|AG|SA|SL|BV|NV|Pvt|Intl|Bros|Assn)\."
+    r"|\b(?:Dr|Prof|Mr|Mrs|Ms|Mx|Jr|Sr|St|vs|etc|ca|approx|cf|al|Dept|Univ|Inst|No|Fig|Vol)\."
+    r")$",
+    re.I,
+)
 
 
 def _starts_lowercase_prose(text: str) -> bool:
     return bool(text) and text[0].islower() and not bool(_CAMEL_BRAND_START_RE.match(text))
 
 
-def _has_structured_header_delimiters(raw: str, date_pattern: re.Pattern) -> bool:
-    if "|" in raw or "│" in raw or "@" in EMAIL_RE.sub("", raw):
+def _ends_sentence_punctuation(text: str) -> bool:
+    stripped = text.rstrip()
+    if not stripped:
+        return False
+    if stripped.endswith(("!", "?", ";")):
         return True
-    without_dates = date_pattern.sub(" ", raw)
-    return "—" in without_dates
+    if stripped.endswith("."):
+        return not bool(_TRAILING_ABBREV_RE.search(stripped))
+    return False
+
+
+def _has_structured_header_delimiters(raw: str, date_pattern: re.Pattern = DATE_PATTERN) -> bool:
+    del date_pattern
+    return "|" in raw or "│" in raw or "@" in EMAIL_RE.sub("", raw)
 
 
 def _looks_like_structured_dated_role_entry(raw: str, date_pattern: re.Pattern) -> bool:
@@ -1857,7 +1953,13 @@ def _looks_like_structured_dated_role_entry(raw: str, date_pattern: re.Pattern) 
         return False
     if _has_structured_header_delimiters(raw, date_pattern):
         return True
+    cleaned = clean_cv_line(raw)
+    if _starts_lowercase_prose(cleaned):
+        return False
     without_dates = clean_cv_line(date_pattern.sub(" ", raw))
+    without_dates_lead = re.sub(r"^[\s:·|–—(),.;-]+", "", without_dates)
+    if _starts_lowercase_prose(without_dates_lead):
+        return False
     has_struct = bool(re.search(r"[|│—–]|\s@\s|\s-\s|:\s", without_dates))
     has_role_or_org = bool(
         ROLE_WORDS.search(without_dates)
@@ -1904,7 +2006,7 @@ def absorb_bleed(rows: list[str]) -> list[str]:
             )
             if (
                 not governs_date
-                and not previous.endswith((".", "!", "?"))
+                and not _ends_sentence_punctuation(previous)
                 and not _has_structured_header_delimiters(tail, DATE_PATTERN)
                 and not _looks_like_structured_dated_role_entry(line, DATE_PATTERN)
                 and (_starts_lowercase_prose(tail) or previous[-1:] in {",", "(", "-", "–", "—", ":"})
@@ -1945,10 +2047,11 @@ def _looks_like_explicit_role_header_line(raw: str, date_pattern: re.Pattern) ->
     cleaned = clean_cv_line(raw)
     if not cleaned or len(cleaned) > 130 or BULLET_RE.match(raw) or date_pattern.search(raw):
         return False
+    if _starts_lowercase_prose(cleaned) and not _has_structured_header_delimiters(raw, date_pattern):
+        return False
     if _ACHIEVEMENT_VERB_RE.match(cleaned) or cleaned.endswith(("!", "?", ";")):
         return False
-    ends_abbrev = bool(re.search(r"(?:\b[A-Z]\.|Inc\.|Ltd\.|Corp\.|Co\.|LLC\.|PLC\.|S\.L\.|GmbH\.)$", cleaned, re.I))
-    if cleaned.endswith(".") and not ends_abbrev:
+    if _ends_sentence_punctuation(cleaned) and not _has_structured_header_delimiters(raw, date_pattern):
         return False
     if re.search(r"[|│—–]|\s@\s", cleaned):
         return True
@@ -2015,8 +2118,7 @@ def _is_pre_date_header_line(chunk: list[str], index: int, date_pattern: re.Patt
     if not (cleaned[:1].isupper() or _CAMEL_BRAND_START_RE.match(cleaned) or has_explicit_delim) or cleaned.endswith(("!", "?")):
         return False
     has_header_sep = has_explicit_delim or bool(re.search(r"[|│—–]|\s@\s|\s-\s", cleaned))
-    ends_abbrev = bool(re.search(r"(?:\b[A-Z]\.|Inc\.|Ltd\.|Corp\.|Co\.|LLC\.|PLC\.|S\.L\.|GmbH\.)$", cleaned, re.I))
-    if cleaned.endswith(".") and not has_header_sep and not ends_abbrev:
+    if _ends_sentence_punctuation(cleaned) and not has_explicit_delim:
         return False
     has_org = bool(ORG_WORDS.search(cleaned))
     has_role = bool(ROLE_WORDS.search(cleaned) or ({w.lower().strip(".,;:") for w in cleaned.split()} & CV_ROLE_WORDS))
@@ -2048,7 +2150,7 @@ def _is_pre_date_header_line(chunk: list[str], index: int, date_pattern: re.Patt
         prev_bullet = clean_cv_line(chunk[index - 1])
         if prev_bullet.endswith(",") and not has_header_sep:
             return False
-        if not prev_bullet.endswith((".", ";", "!")) and not (has_header_sep or has_org or has_role):
+        if not _ends_sentence_punctuation(prev_bullet) and not (has_header_sep or has_org or has_role):
             return False
     return True
 
@@ -2084,14 +2186,15 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
             if (
                 in_bullet
                 and not _date_line_meta_location(stripped, date_pattern)[0]
-                and not prev_bullet_text.endswith((".", "!", "?", ";"))
+                and not _ends_sentence_punctuation(prev_bullet_text)
                 and not _looks_like_structured_dated_role_entry(stripped, date_pattern)
             ):
                 if _starts_lowercase_prose(clean):
                     is_wrapped_bullet = True
                 else:
                     lead = re.match(r"^(" + DATE_RANGE + r")(?:[),.;:]|\s)+(\S.*)$", clean, re.I)
-                    if lead and _starts_lowercase_prose(lead.group(2)):
+                    lead_tail = re.sub(r"^[–—-]\s*", "", lead.group(2)) if lead else ""
+                    if lead and _starts_lowercase_prose(lead_tail):
                         is_wrapped_bullet = True
                     elif re.search(
                         r"(?:\(|\b(?:from|between|during|since|until|through|spanning|covering))\s*$",
@@ -2123,7 +2226,7 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
         if in_bullet:
             is_undated_bullet_cont = (
                 not _has_structured_header_delimiters(stripped, date_pattern)
-                and not (prev_bullet_text.endswith((".", "!", "?", ";")) and bool(_CAMEL_BRAND_START_RE.match(clean)))
+                and not (_ends_sentence_punctuation(prev_bullet_text) and bool(_CAMEL_BRAND_START_RE.match(clean)))
                 and (_starts_lowercase_prose(clean) or not _looks_like_explicit_role_header_line(stripped, date_pattern))
             )
             if is_undated_bullet_cont:

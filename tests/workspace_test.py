@@ -358,6 +358,92 @@ def main() -> None:
                     [expected_bullet],
                 ), (section_key, rec)
 
+            # B2(a5): Single-field edit on multi-pipe record (`title="Engineer | Research"`,
+            # `organization="Example Org | Labs"`, `dates="2020–2023"`, `location="Leeds | York"`):
+            # changing ONLY `dates` to `"Undated"` preserves all four pipe-bearing slots cleanly.
+            multi_pipe_seed = call(
+                port,
+                "POST",
+                "/api/profile",
+                {
+                    "name": "Jane London",
+                    "experiences": [
+                        {
+                            "title": "Engineer | Research",
+                            "organization": "Example Org | Labs",
+                            "dates": "2020–2023",
+                            "location": "Leeds | York",
+                            "bullets": ["Built distributed research tooling."],
+                        }
+                    ],
+                    "projects": [
+                        {
+                            "title": "Engineer | Research",
+                            "organization": "Example Org | Labs",
+                            "dates": "2020–2023",
+                            "location": "Leeds | York",
+                            "bullets": ["Initial project milestone."],
+                        }
+                    ],
+                    "education": [
+                        {
+                            "title": "Engineer | Research",
+                            "organization": "Example Org | Labs",
+                            "dates": "2020–2023",
+                            "location": "Leeds | York",
+                            "bullets": ["Initial thesis note."],
+                        }
+                    ],
+                },
+                cookie=cookie,
+            )
+            assert multi_pipe_seed[0] == 200
+            undated_multi_pipe_edit = {
+                **multi_pipe_seed[1]["profile"],
+                "experience_text": "Engineer | Research | Example Org | Labs | Undated | Leeds | York\n- Built distributed research tooling.",
+                "project_text": "Engineer | Research | Example Org | Labs | Undated | Leeds | York\n- Initial project milestone.",
+                "education_text": "Engineer | Research | Example Org | Labs | Undated | Leeds | York\n- Initial thesis note.",
+            }
+            status, undated_multi_pipe_saved, _ = call(port, "POST", "/api/profile", undated_multi_pipe_edit, cookie=cookie)
+            assert status == 200, undated_multi_pipe_saved
+            for section_key, expected_bullet in (
+                ("experiences", "Built distributed research tooling."),
+                ("projects", "Initial project milestone."),
+                ("education", "Initial thesis note."),
+            ):
+                rec = undated_multi_pipe_saved["profile"][section_key][0]
+                assert (rec["title"], rec["subtitle"], rec["dates"], rec["location"], rec["bullets"]) == (
+                    "Engineer | Research",
+                    "Example Org | Labs",
+                    "Undated",
+                    "Leeds | York",
+                    [expected_bullet],
+                ), (section_key, rec)
+
+            # Also verify single-slot anchor matcher directly for title, organization, dates, and location edits.
+            anchor_existing = {
+                "title": "Engineer | Research",
+                "subtitle": "Example Org | Labs",
+                "dates": "2020–2023",
+                "location": "Leeds | York",
+            }
+            assert app._parse_edited_header_against_existing(
+                "Engineer | Research | Example Org | Labs | Undated | Leeds | York",
+                anchor_existing,
+            ) == ("Engineer | Research", "Example Org | Labs", "Undated", "Leeds | York")
+            assert app._parse_edited_header_against_existing(
+                "Engineer | Research | Example Org | Labs | 2020–2023 | London | Remote",
+                anchor_existing,
+            ) == ("Engineer | Research", "Example Org | Labs", "2020–2023", "London | Remote")
+            assert app._parse_edited_header_against_existing(
+                "Engineer | Research | New Org | Core | 2020–2023 | Leeds | York",
+                anchor_existing,
+            ) == ("Engineer | Research", "New Org | Core", "2020–2023", "Leeds | York")
+            assert app._parse_edited_header_against_existing(
+                "Principal | Staff | Example Org | Labs | 2020–2023 | Leeds | York",
+                anchor_existing,
+            ) == ("Principal | Staff", "Example Org | Labs", "2020–2023", "Leeds | York")
+
             # General fallback in `normalize_records` when `len(parts) > 4` without any prior saved record.
             direct_pipe_parsed = app.normalize_records(
                 "Engineer | Research | Example Org | 2020–2023 | York\n- Standalone fallback bullet.",

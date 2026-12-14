@@ -235,6 +235,33 @@ EXPERIENCE_CASES = [
         1,
         2,
     ),
+    (
+        "wrapped bullet date continuation with em-dash after abbreviation before eBay role header",
+        "Jane London\n\nWork Experience\n"
+        "Engineer | Example Org | 2022 – Present\n"
+        "• Ran a phased migration for Example Inc.\n"
+        "during the Jan 2023 to Mar 2024 rollout — without downtime\n"
+        "eBay Inc. | Senior Analyst | 03/2019 – 01/2022\n"
+        "• Built marketplace reporting pipelines.\n",
+        "Engineer",
+        "2022 – Present",
+        "Example Org",
+        1,
+        2,
+    ),
+    (
+        "single-role wrapped bullet date continuation with em-dash after trailing abbreviation",
+        "Jane London\n\nWork Experience\n"
+        "Engineer | Example Org | 2022 – Present\n"
+        "• Ran a phased migration for Example Inc.\n"
+        "during the Jan 2023 to Mar 2024 rollout — without downtime\n"
+        "• Built payment services.\n",
+        "Engineer",
+        "2022 – Present",
+        "Example Org",
+        2,
+        1,
+    ),
 ]
 
 LANGUAGE_CASES = [
@@ -1019,6 +1046,43 @@ def main() -> None:
                     ["Built marketplace reporting pipelines."],
                 ):
                     failures.append(f"{label} role 2 mismatch: {second!r}")
+            if label == "wrapped bullet date continuation with em-dash after abbreviation before eBay role header" and len(records) == 2:
+                if first["bullets"] != [
+                    "Ran a phased migration for Example Inc. during the Jan 2023 to Mar 2024 rollout — without downtime"
+                ]:
+                    failures.append(f"{label} role 1 bullets mismatch: {first['bullets']!r}")
+                second = records[1]
+                if (second["title"], second["subtitle"], second["dates"], second["bullets"]) != (
+                    "Senior Analyst",
+                    "eBay Inc.",
+                    "03/2019 – 01/2022",
+                    ["Built marketplace reporting pipelines."],
+                ):
+                    failures.append(f"{label} role 2 mismatch: {second!r}")
+            if label == "single-role wrapped bullet date continuation with em-dash after trailing abbreviation":
+                if first["bullets"] != [
+                    "Ran a phased migration for Example Inc. during the Jan 2023 to Mar 2024 rollout — without downtime",
+                    "Built payment services.",
+                ]:
+                    failures.append(f"{label} role 1 bullets mismatch: {first['bullets']!r}")
+
+        for abbrev in (
+            "Inc.", "Ltd.", "Corp.", "Co.", "GmbH.", "Dr.", "Prof.", "Mr.", "Mrs.",
+            "Ms.", "Jr.", "Sr.", "St.", "vs.", "etc.", "e.g.", "i.e.", "U.S.", "U.K.",
+        ):
+            abbrev_cv = (
+                "Jane London\n\nWork Experience\n"
+                "Engineer | Example Org | 2022 – Present\n"
+                f"• Ran a phased migration for Example {abbrev}\n"
+                "during the Jan 2023 to Mar 2024 rollout — without downtime\n"
+                "eBay Inc. | Senior Analyst | 03/2019 – 01/2022\n"
+                "• Built marketplace reporting pipelines.\n"
+            )
+            abbrev_roles = app.parse_work_experience(app.cv_lines(abbrev_cv))
+            if len(abbrev_roles) != 2 or abbrev_roles[0]["bullets"] != [
+                f"Ran a phased migration for Example {abbrev} during the Jan 2023 to Mar 2024 rollout — without downtime"
+            ]:
+                failures.append(f"trailing abbreviation {abbrev!r} broke wrapped dated em-dash bullet: {abbrev_roles!r}")
 
         ai_title, ai_org = ai_cannot_reverse_a_sound_role(app)
         if (ai_title, ai_org) != ("Data Scientist", "Acme Energy Ltd."):
@@ -1030,16 +1094,62 @@ def main() -> None:
                 failures.append(f"{label}: got {got!r}, expected {expected!r}")
 
         samples = sorted((ROOT / "template_samples" / "pdfs").glob("*.pdf"))
+        if len(samples) != 13:
+            failures.append(f"expected 13 bundled sample PDFs, found {len(samples)}")
+        expected_sample_roles = [
+            ("Senior Data Scientist", "Northwind Insurance Group", "2022 – Present", "Frankfurt", 4),
+            ("Data Scientist, Health Analytics", "Meridian Health Trust", "2019 – 2022", "London", 3),
+            ("Machine Learning Engineer", "Kestrel Analytics", "2017 – 2019", "Lagos, Nigeria", 3),
+            ("Instructor, Applied Machine Learning", "Example", "2018 – Present", "", 3),
+            ("Analyst, Actuarial & Data", "Sabine Reinsurance", "2015 – 2017", "Zurich, Switzerland", 2),
+        ]
         for sample in samples:
             sample_lines = app.cv_lines(app.extract_text(sample))
             name = app.parsed_name(sample_lines)
             location = app.parsed_location(sample_lines)
-            if not name:
-                failures.append(f"{sample.name}: no name found in the rendered sample CV")
+            sample_roles = app.parse_work_experience(sample_lines)
+            if name != "Simi Dalo Mwadkwon":
+                failures.append(f"{sample.name}: got name={name!r}, expected 'Simi Dalo Mwadkwon'")
             if sample.name == "ridgeline.pdf" and location != "Bonn, Germany":
                 failures.append(f"ridgeline.pdf location regression: got {location!r}, expected 'Bonn, Germany'")
             elif location != "Bonn, Germany":
                 failures.append(f"{sample.name}: got location={location!r}, expected 'Bonn, Germany'")
+            if len(sample_roles) != 5:
+                failures.append(f"{sample.name}: read {len(sample_roles)} roles, expected 5: {sample_roles!r}")
+                continue
+            for idx, (exp_title, exp_org, exp_dates, exp_loc_substr, exp_bcount) in enumerate(expected_sample_roles):
+                role = sample_roles[idx]
+                for field_name in ("title", "subtitle", "location"):
+                    if "no incident" in role[field_name].lower() or "no retrofit" in role[field_name].lower():
+                        failures.append(f"{sample.name} role {idx + 1} leaked prose fragment into {field_name}: {role!r}")
+                if role["title"] != exp_title or role["dates"] != exp_dates or len(role["bullets"]) != exp_bcount:
+                    failures.append(
+                        f"{sample.name} role {idx + 1} mismatch: got {role!r}, expected {exp_title!r} / {exp_dates!r} / {exp_bcount} bullets"
+                    )
+                if idx == 3:
+                    if not role["subtitle"].startswith(exp_org):
+                        failures.append(f"{sample.name} role 4 employer mismatch: got {role['subtitle']!r}, expected prefix {exp_org!r}")
+                elif role["subtitle"] != exp_org:
+                    failures.append(f"{sample.name} role {idx + 1} employer mismatch: got {role['subtitle']!r}, expected {exp_org!r}")
+                if exp_loc_substr and exp_loc_substr not in role["location"]:
+                    failures.append(
+                        f"{sample.name} role {idx + 1} location mismatch: got {role['location']!r}, expected {exp_loc_substr!r}"
+                    )
+            if sample.name == "quietude.pdf":
+                exact_quietude = [
+                    ("Senior Data Scientist", "Northwind Insurance Group", "2022 – Present", "Frankfurt", 4),
+                    ("Data Scientist, Health Analytics", "Meridian Health Trust", "2019 – 2022", "London, UK", 3),
+                    ("Machine Learning Engineer", "Kestrel Analytics", "2017 – 2019", "Lagos, Nigeria", 3),
+                    ("Instructor, Applied Machine Learning", "Example Institute", "2018 – Present", "Jos, Nigeria", 3),
+                    ("Analyst, Actuarial & Data", "Sabine Reinsurance", "2015 – 2017", "Zurich, Switzerland", 2),
+                ]
+                got_quietude = [
+                    (r["title"], r["subtitle"], r["dates"], r["location"], len(r["bullets"])) for r in sample_roles
+                ]
+                if got_quietude != exact_quietude:
+                    failures.append(f"quietude.pdf exact roles mismatch: got {got_quietude!r}, expected {exact_quietude!r}")
+                if not any("moved — no incident, no retrofit." in b for b in sample_roles[1]["bullets"]):
+                    failures.append(f"quietude.pdf role 2 lost wrapped em-dash bullet fragment: {sample_roles[1]['bullets']!r}")
 
         fixtures = fixture_pdfs(app, temp_dir)
         for fixture in fixtures:
