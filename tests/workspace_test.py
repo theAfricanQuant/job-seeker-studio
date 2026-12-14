@@ -212,9 +212,107 @@ def main() -> None:
             assert unchanged_saved["profile"]["education"][0]["title"] == "MSc | Computing"
             assert unchanged_saved["profile"]["education"][0]["location"] == "Leeds"
 
+            # B2(a2): Editing ONLY a bullet on a pipe-bearing record preserves `(title, subtitle, dates, location)`
+            # across `experiences`, `projects`, AND `education`.
+            pipe_uniform_seed = call(
+                port,
+                "POST",
+                "/api/profile",
+                {
+                    "name": "Jane London",
+                    "experiences": [
+                        {
+                            "title": "Engineer | Research",
+                            "subtitle": "Example Org",
+                            "dates": "2020–2023",
+                            "location": "Leeds",
+                            "bullets": ["Built distributed research tooling."],
+                        }
+                    ],
+                    "projects": [
+                        {
+                            "title": "Engineer | Research",
+                            "subtitle": "Example Org",
+                            "dates": "2020–2023",
+                            "location": "Leeds",
+                            "bullets": ["Initial project milestone."],
+                        }
+                    ],
+                    "education": [
+                        {
+                            "title": "Engineer | Research",
+                            "subtitle": "Example Org",
+                            "dates": "2020–2023",
+                            "location": "Leeds",
+                            "bullets": ["Initial thesis note."],
+                        }
+                    ],
+                },
+                cookie=cookie,
+            )
+            assert pipe_uniform_seed[0] == 200
+            bullet_only_edit = {
+                **pipe_uniform_seed[1]["profile"],
+                "experience_text": "Engineer | Research | Example Org | 2020–2023 | Leeds\n- Updated experience achievement.",
+                "project_text": "Engineer | Research | Example Org | 2020–2023 | Leeds\n- Updated project deliverable.",
+                "education_text": "Engineer | Research | Example Org | 2020–2023 | Leeds\n- Updated dissertation focus.",
+            }
+            status, bullet_edited_saved, _ = call(port, "POST", "/api/profile", bullet_only_edit, cookie=cookie)
+            assert status == 200, bullet_edited_saved
+            for section_key, expected_bullet in (
+                ("experiences", "Updated experience achievement."),
+                ("projects", "Updated project deliverable."),
+                ("education", "Updated dissertation focus."),
+            ):
+                rec = bullet_edited_saved["profile"][section_key][0]
+                assert (rec["title"], rec["subtitle"], rec["dates"], rec["location"], rec["bullets"]) == (
+                    "Engineer | Research",
+                    "Example Org",
+                    "2020–2023",
+                    "Leeds",
+                    [expected_bullet],
+                ), (section_key, rec)
+
+            # B2(a3): Editing ONLY location `"Leeds"` -> `"York"` on a pipe-bearing record preserves `title == "Engineer | Research"`.
+            location_only_edit = {
+                **bullet_edited_saved["profile"],
+                "experience_text": "Engineer | Research | Example Org | 2020–2023 | York\n- Updated experience achievement.",
+                "project_text": "Engineer | Research | Example Org | 2020–2023 | York\n- Updated project deliverable.",
+                "education_text": "Engineer | Research | Example Org | 2020–2023 | York\n- Updated dissertation focus.",
+            }
+            status, location_edited_saved, _ = call(port, "POST", "/api/profile", location_only_edit, cookie=cookie)
+            assert status == 200, location_edited_saved
+            for section_key, expected_bullet in (
+                ("experiences", "Updated experience achievement."),
+                ("projects", "Updated project deliverable."),
+                ("education", "Updated dissertation focus."),
+            ):
+                rec = location_edited_saved["profile"][section_key][0]
+                assert (rec["title"], rec["subtitle"], rec["dates"], rec["location"], rec["bullets"]) == (
+                    "Engineer | Research",
+                    "Example Org",
+                    "2020–2023",
+                    "York",
+                    [expected_bullet],
+                ), (section_key, rec)
+
+            # General fallback in `normalize_records` when `len(parts) > 4` without any prior saved record.
+            direct_pipe_parsed = app.normalize_records(
+                "Engineer | Research | Example Org | 2020–2023 | York\n- Standalone fallback bullet.",
+                1,
+            )
+            assert len(direct_pipe_parsed) == 1
+            assert (
+                direct_pipe_parsed[0]["title"],
+                direct_pipe_parsed[0]["subtitle"],
+                direct_pipe_parsed[0]["dates"],
+                direct_pipe_parsed[0]["location"],
+                direct_pipe_parsed[0]["bullets"],
+            ) == ("Engineer | Research", "Example Org", "2020–2023", "York", ["Standalone fallback bullet."])
+
             # B2(b): Genuinely edited `experience_text` updates records even when stale array is present.
             edited_form = {
-                **unchanged_saved["profile"],
+                **location_edited_saved["profile"],
                 "experience_text": "Staff Engineer | Example Org | 2023–Present | Leeds\n- Led platform reliability.",
             }
             status, genuinely_edited, _ = call(port, "POST", "/api/profile", edited_form, cookie=cookie)

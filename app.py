@@ -198,11 +198,15 @@ def empty_profile() -> dict:
     }
 
 
+def _format_record_header(record: dict) -> str:
+    return f"{record.get('title', '')} | {record.get('subtitle', '')} | {record.get('dates', '')} | {record.get('location', '')}"
+
+
 def _format_records_for_form(records: list[dict]) -> str:
     """Match `recordText(records)` in `app.js` so unedited browser saves stay lossless when fields contain `|`."""
     return "\n\n".join(
         "\n".join([
-            f"{record.get('title', '')} | {record.get('subtitle', '')} | {record.get('dates', '')} | {record.get('location', '')}",
+            _format_record_header(record),
             *(f"- {bullet}" for bullet in record.get("bullets", [])),
         ])
         for record in records
@@ -214,24 +218,134 @@ def _normalize_form_text(value: str) -> str:
     return "\n".join(lines).strip()
 
 
-def _resolve_profile_records(profile: dict, array_key: str, text_key: str, limit: int) -> list[dict]:
-    """Prefer edited `*_text` form fields whenever present, while preserving unchanged arrays carrying `|`."""
+def _parse_record_bullets(lines: list[str]) -> list[str]:
+    bullets: list[str] = []
+    for line in lines:
+        cleaned = re.sub(r"^(?:[-*•●▪‣])\s*", "", line).strip()
+        if cleaned:
+            bullets.append(cleaned)
+    return bullets
+
+
+def _looks_like_record_date_field(value: str) -> bool:
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    return bool(
+        DATE_PATTERN.search(cleaned)
+        or re.search(r"\b(?:19|20)\d{2}\b|\b(?:present|current|now|ongoing|till\s+date|to\s+date)\b", cleaned, re.I)
+    )
+
+
+def _split_record_header_fields(fields: list[str]) -> tuple[str, str, str, str]:
+    if not fields:
+        return "", "", "", ""
+    if len(fields) <= 4:
+        return (
+            fields[0],
+            fields[1] if len(fields) > 1 else "",
+            fields[2] if len(fields) > 2 else "",
+            fields[3] if len(fields) > 3 else "",
+        )
+    if not _looks_like_record_date_field(fields[-2]) and _looks_like_record_date_field(fields[2]):
+        return fields[0], fields[1], fields[2], " | ".join(fields[3:])
+    return " | ".join(fields[:-3]), fields[-3], fields[-2], fields[-1]
+
+
+def _match_existing_record_header(
+    fields: list[str],
+    existing: list[dict],
+    used_indices: set[int],
+) -> tuple[tuple[str, str, str, str], int] | None:
+    candidate_indices = [idx for idx in range(len(existing)) if idx not in used_indices] + [
+        idx for idx in range(len(existing)) if idx in used_indices
+    ]
+    for idx in candidate_indices:
+        rec = existing[idx]
+        rec_fields = [part.strip() for part in _format_record_header(rec).split("|")]
+        if fields == rec_fields or (not rec.get("location") and rec_fields and rec_fields[-1] == "" and fields == rec_fields[:-1]):
+            return (rec["title"], rec["subtitle"], rec["dates"], rec["location"]), idx
+
+    for idx in candidate_indices:
+        rec = existing[idx]
+        t_parts = [part.strip() for part in rec["title"].split("|")]
+        s_parts = [part.strip() for part in rec["subtitle"].split("|")]
+        d_parts = [part.strip() for part in rec["dates"].split("|")]
+        if len(t_parts) >= 2 and fields[:len(t_parts)] == t_parts and len(fields) > len(t_parts):
+            rest = fields[len(t_parts):]
+            if len(s_parts) >= 2 and rest[:len(s_parts)] == s_parts and len(rest) >= len(s_parts) + 1:
+                tail = rest[len(s_parts):]
+                return (rec["title"], rec["subtitle"], tail[0], " | ".join(tail[1:]) if len(tail) > 1 else ""), idx
+            if len(rest) == 3:
+                return (rec["title"], rest[0], rest[1], rest[2]), idx
+            if len(rest) == 2:
+                return (rec["title"], rest[0], rest[1], ""), idx
+            if len(rest) == 1:
+                return (rec["title"], rest[0], "", ""), idx
+            if len(rest) > 3 and rest[0] == rec["subtitle"] and len(d_parts) == 1 and rest[1] == rec["dates"]:
+                return (rec["title"], rec["subtitle"], rec["dates"], " | ".join(rest[2:])), idx
+        if len(t_parts) >= 2 and len(fields) >= 5 and fields[-3] == rec["subtitle"] and (
+            fields[-2] == rec["dates"] or fields[-1] == rec["location"]
+        ):
+            return (" | ".join(fields[:-3]), fields[-3], fields[-2], fields[-1]), idx
+        if len(s_parts) >= 2 and len(t_parts) == 1 and fields[1:1 + len(s_parts)] == s_parts and len(fields) >= 2 + len(s_parts):
+            tail = fields[1 + len(s_parts):]
+            return (fields[0], rec["subtitle"], tail[0], " | ".join(tail[1:]) if len(tail) > 1 else ""), idx
+    return None
+
+
+def _resolve_profile_records(
+    profile: dict,
+    array_key: str,
+    text_key: str,
+    limit: int,
+    stored_records: object = None,
+) -> list[dict]:
+    """Prefer edited `*_text` form fields whenever present, while preserving pipe-bearing headers across partial edits."""
     if text_key in profile and profile[text_key] is not None:
         raw_text = profile[text_key]
         if not isinstance(raw_text, str):
             raise ValueError(f"{text_key} must be a string.")
-        if array_key in profile and isinstance(profile[array_key], list):
-            existing = normalize_records(profile[array_key], limit)
+        raw_existing = profile[array_key] if (array_key in profile and isinstance(profile[array_key], list)) else stored_records
+        if isinstance(raw_existing, list):
+            existing = normalize_records(raw_existing, limit)
             if _normalize_form_text(raw_text) == _normalize_form_text(_format_records_for_form(existing)):
                 return existing
             if raw_text.strip() and existing:
                 existing_by_block = {_normalize_form_text(_format_records_for_form([rec])): rec for rec in existing}
                 blocks = [block.strip() for block in re.split(r"\n\s*\n", raw_text.strip()) if block.strip()]
                 resolved: list[dict] = []
+                used_indices: set[int] = set()
                 for block in blocks:
                     norm_block = _normalize_form_text(block)
                     if norm_block in existing_by_block:
-                        resolved.append(existing_by_block[norm_block])
+                        matched_rec = existing_by_block[norm_block]
+                        for idx, rec in enumerate(existing):
+                            if idx not in used_indices and rec == matched_rec:
+                                used_indices.add(idx)
+                                break
+                        resolved.append(matched_rec)
+                        continue
+                    lines = [line.strip() for line in block.splitlines() if line.strip()]
+                    if not lines:
+                        continue
+                    fields = [field.strip() for field in lines[0].split("|")]
+                    matched = _match_existing_record_header(fields, existing, used_indices)
+                    if matched is not None:
+                        (title, subtitle, dates, location), matched_idx = matched
+                        used_indices.add(matched_idx)
+                        resolved.extend(
+                            normalize_records(
+                                [{
+                                    "title": title,
+                                    "subtitle": subtitle,
+                                    "dates": dates,
+                                    "location": location,
+                                    "bullets": _parse_record_bullets(lines[1:]),
+                                }],
+                                1,
+                            )
+                        )
                     else:
                         resolved.extend(normalize_records(block, 1))
                 return resolved[:limit]
@@ -240,6 +354,7 @@ def _resolve_profile_records(profile: dict, array_key: str, text_key: str, limit
 
 
 def write_profile(profile: dict, workspace_token: str) -> dict:
+    stored = read_profile(workspace_token) if workspace_profile_file(workspace_token).exists() else {}
     clean = {
         "name": str(profile.get("name", "")).strip()[:100],
         "email": str(profile.get("email", "")).strip()[:160],
@@ -247,9 +362,9 @@ def write_profile(profile: dict, workspace_token: str) -> dict:
         "location": str(profile.get("location", "")).strip()[:100],
         "headline": str(profile.get("headline", "")).strip()[:220],
         "skills": normalize_skills(profile.get("skills", [])),
-        "experiences": _resolve_profile_records(profile, "experiences", "experience_text", 8),
-        "education": _resolve_profile_records(profile, "education", "education_text", 6),
-        "projects": _resolve_profile_records(profile, "projects", "project_text", 6),
+        "experiences": _resolve_profile_records(profile, "experiences", "experience_text", 8, stored.get("experiences")),
+        "education": _resolve_profile_records(profile, "education", "education_text", 6, stored.get("education")),
+        "projects": _resolve_profile_records(profile, "projects", "project_text", 6, stored.get("projects")),
         "languages": normalize_skills(profile.get("languages", [])),
         "source_excerpt": str(profile.get("source_excerpt", "")).strip()[:12000],
         "cv_template": str(profile.get("cv_template", "ats-plain")).strip().lower() if str(profile.get("cv_template", "ats-plain")).strip().lower() in CV_TEMPLATES else "ats-plain",
@@ -284,12 +399,13 @@ def normalize_records(value: object, limit: int) -> list[dict]:
             if not lines:
                 continue
             fields = [field.strip() for field in lines[0].split("|")]
+            title, subtitle, dates, location = _split_record_header_fields(fields)
             records.append({
-                "title": fields[0] if fields else "",
-                "subtitle": fields[1] if len(fields) > 1 else "",
-                "dates": fields[2] if len(fields) > 2 else "",
-                "location": fields[3] if len(fields) > 3 else "",
-                "bullets": [re.sub(r"^(?:[-*•●▪‣])\s*", "", line).strip() for line in lines[1:] if re.sub(r"^(?:[-*•●▪‣])\s*", "", line).strip()],
+                "title": title,
+                "subtitle": subtitle,
+                "dates": dates,
+                "location": location,
+                "bullets": _parse_record_bullets(lines[1:]),
             })
     else:
         records = value if isinstance(value, list) else []
@@ -298,7 +414,7 @@ def normalize_records(value: object, limit: int) -> list[dict]:
         if not isinstance(item, dict):
             continue
         title = str(item.get("title", "")).strip()[:160]
-        subtitle = str(item.get("subtitle", item.get("company", ""))).strip()[:160]
+        subtitle = str(item.get("subtitle", item.get("company", item.get("organization", "")))).strip()[:160]
         dates = str(item.get("dates", "")).strip()[:80]
         location = str(item.get("location", "")).strip()[:100]
         raw_bullets = item.get("bullets", item.get("lines", []))
@@ -516,13 +632,21 @@ def _candidate_gutter_cuts(spans: list[_PdfSpan], low_x: float, high_x: float, m
     return cuts
 
 
+def _pdf_rows_have_section_heading(rows: list[list[_PdfSpan]], known_headings: set[str]) -> bool:
+    for row in rows:
+        row_text = clean_cv_line(" ".join(s.text for s in sorted(row, key=lambda item: item.x0))).rstrip(":")
+        if heading_key(row_text) in known_headings:
+            return True
+    return False
+
+
 def _split_pdf_region(spans: list[_PdfSpan], page_width: float, depth: int = 0) -> list[str]:
     if not spans:
         return []
     min_x = min(span.x0 for span in spans)
     max_x = max(span.x1 for span in spans)
     region_w = max_x - min_x
-    if depth >= 3 or len(spans) < 6 or region_w < 140.0:
+    if depth >= 3 or len(spans) < 6 or region_w < 120.0:
         return _render_pdf_column(spans)
 
     min_gutter = max(14.0, 0.024 * page_width)
@@ -632,6 +756,11 @@ def _split_pdf_region(spans: list[_PdfSpan], page_width: float, depth: int = 0) 
             gutter_w = gutter_right - gutter_left
             left_w = (gutter_left - min(span.x0 for span in rem_left)) if rem_left else 0.0
             right_w = (max(span.x1 for span in rem_right) - gutter_right) if rem_right else 0.0
+            has_section_heading = (
+                _pdf_rows_have_section_heading(left_rows, known_headings)
+                or _pdf_rows_have_section_heading(right_rows, known_headings)
+            )
+            effective_major_col = 55.0 if has_section_heading else min_major_col
 
             if (
                 len(left_rows) >= 3
@@ -642,7 +771,7 @@ def _split_pdf_region(spans: list[_PdfSpan], page_width: float, depth: int = 0) 
                 and gutter_w >= min_gutter
                 and left_w >= 45.0
                 and right_w >= 45.0
-                and max(left_w, right_w) >= min_major_col
+                and max(left_w, right_w) >= effective_major_col
                 and not _is_pdf_date_rail(rem_left, page_width)
                 and not _is_pdf_date_rail(rem_right, page_width)
                 and not _is_pdf_compact_table(rem_left, rem_right)
@@ -781,6 +910,18 @@ def _extract_pdf_text(path: Path) -> str:
         raise ValueError("This PDF could not be read. Try a text-based PDF or a .docx/.txt CV.") from error
 
 
+def _select_alternate_content_branch(alt_elem: ElementTree.Element) -> ElementTree.Element | None:
+    """Per OOXML Markup Compatibility, pick the first mc:Choice branch, or mc:Fallback if none exists."""
+    fallback: ElementTree.Element | None = None
+    for child in alt_elem:
+        child_tag = child.tag.rsplit("}", 1)[-1]
+        if child_tag == "Choice":
+            return child
+        if child_tag == "Fallback" and fallback is None:
+            fallback = child
+    return fallback
+
+
 def _collect_docx_run(run_elem: ElementTree.Element, chunks: list[str]) -> None:
     for item in run_elem:
         tag = item.tag.rsplit("}", 1)[-1]
@@ -790,16 +931,25 @@ def _collect_docx_run(run_elem: ElementTree.Element, chunks: list[str]) -> None:
             chunks.append("\t")
         elif tag in {"br", "cr"}:
             chunks.append("\n")
+        elif tag == "AlternateContent":
+            chosen = _select_alternate_content_branch(item)
+            if chosen is not None:
+                _collect_docx_run(chosen, chunks)
 
 
 def _collect_docx_paragraph_chunks(container: ElementTree.Element, chunks: list[str]) -> None:
     for child in container:
         tag = child.tag.rsplit("}", 1)[-1]
-        if tag in {"pPr", "rPr", "del", "drawing", "pict", "txbxContent", "p", "tbl", "Fallback"}:
+        if tag in {"pPr", "rPr", "del", "drawing", "pict", "txbxContent", "p", "tbl"}:
+            continue
+        if tag == "AlternateContent":
+            chosen = _select_alternate_content_branch(child)
+            if chosen is not None:
+                _collect_docx_paragraph_chunks(chosen, chunks)
             continue
         if tag == "r":
             _collect_docx_run(child, chunks)
-        elif tag in {"hyperlink", "ins", "smartTag", "fldSimple", "sdt", "sdtContent", "customXml", "AlternateContent", "Choice"}:
+        elif tag in {"hyperlink", "ins", "smartTag", "fldSimple", "sdt", "sdtContent", "customXml", "Choice", "Fallback"}:
             _collect_docx_paragraph_chunks(child, chunks)
 
 
@@ -808,7 +958,10 @@ def _iter_docx_paragraphs(root: ElementTree.Element):
     while stack:
         elem = stack.pop()
         tag = elem.tag.rsplit("}", 1)[-1]
-        if tag == "Fallback":
+        if tag == "AlternateContent":
+            chosen = _select_alternate_content_branch(elem)
+            if chosen is not None:
+                stack.append(chosen)
             continue
         if tag == "p":
             yield elem
@@ -1648,14 +1801,28 @@ def institution_below(section: list[str], start: int) -> tuple[str, str]:
     return "", ""
 
 
+def _has_undated_role_header_before_next_date(rows: list[str], start_idx: int) -> bool:
+    for nxt in rows[start_idx:]:
+        stripped = nxt.strip()
+        if not stripped or BULLET_RE.match(stripped):
+            continue
+        if DATE_PATTERN.search(stripped):
+            return False
+        if "│" in stripped or "|" in stripped or _looks_like_explicit_role_header_line(stripped, DATE_PATTERN):
+            return True
+    return False
+
+
 def absorb_bleed(rows: list[str]) -> list[str]:
     """A line that opens with a date and continues in prose is the tail of the entry above.
 
     A two-column PDF keeps printing the right column while the left column has already
     moved on to the next date ("10/2020 – 10/2022   and other GET.transform donors).").
+    Only peel out that leading date when an undated role header actually sits below it
+    and the previous line did not end with a preposition governing the date range.
     """
     merged: list[str] = []
-    for line in rows:
+    for idx, line in enumerate(rows):
         if BULLET_RE.match(line.strip()):
             merged.append(line)
             continue
@@ -1663,9 +1830,19 @@ def absorb_bleed(rows: list[str]) -> list[str]:
         lead = re.match(r"^(" + DATE_RANGE + r")\s+(\S.*)$", clean, re.I)
         if lead and merged:
             tail = lead.group(2)
-            previous = clean_cv_line(merged[-1])
-            if tail[:1].islower() or previous[-1:] in {",", "(", "-", "–", "—", ":"}:
-                merged[-1] = clean_cv_line(f"{merged[-1]} {tail}")
+            prev_raw = merged[-1].strip()
+            prev_marker = BULLET_RE.match(prev_raw)
+            previous = clean_cv_line(prev_marker.group(1) if prev_marker else prev_raw)
+            governs_date = bool(
+                re.search(r"\b(?:from|between|during|since|until|through|spanning|covering)\s*$", previous, re.I)
+            )
+            if (
+                not governs_date
+                and (tail[:1].islower() or previous[-1:] in {",", "(", "-", "–", "—", ":"})
+                and _has_undated_role_header_before_next_date(rows, idx + 1)
+            ):
+                joined_prev = clean_cv_line(f"{previous} {tail}")
+                merged[-1] = f"• {joined_prev}" if prev_marker else joined_prev
                 merged.append(lead.group(1))
                 continue
         merged.append(line)
@@ -1817,10 +1994,61 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
     end = section_index(lines, non_exp_breaks, start + 1) or len(lines)
     chunk = absorb_bleed(lines[start + 1:end])
     date_pattern = DATE_PATTERN
-    boundaries = [
-        index for index, line in enumerate(chunk)
-        if not BULLET_RE.match(line.strip()) and date_pattern.search(line)
-    ]
+    boundaries: list[int] = []
+    in_bullet = False
+    prev_bullet_text = ""
+    for index, line in enumerate(chunk):
+        stripped = line.strip()
+        clean = clean_cv_line(stripped)
+        if not clean:
+            continue
+        marker = BULLET_RE.match(stripped)
+        if marker:
+            in_bullet = True
+            prev_bullet_text = clean_cv_line(marker.group(1))
+            continue
+        if date_pattern.search(stripped):
+            is_wrapped_bullet = False
+            if in_bullet and not _date_line_meta_location(stripped, date_pattern)[0]:
+                if clean[:1].islower():
+                    is_wrapped_bullet = True
+                elif not prev_bullet_text.endswith((".", "!", "?", ";")):
+                    lead = re.match(r"^(" + DATE_RANGE + r")(?:[),.;:]|\s)+(\S.*)$", clean, re.I)
+                    if lead and lead.group(2)[:1].islower():
+                        is_wrapped_bullet = True
+                    elif re.search(
+                        r"(?:\(|\b(?:from|between|during|since|until|through|spanning|covering))\s*$",
+                        prev_bullet_text,
+                        re.I,
+                    ) and re.fullmatch(r"(?:" + DATE_RANGE + r")[).,:;]", clean, re.I):
+                        is_wrapped_bullet = True
+                    else:
+                        without_dates = clean_cv_line(date_pattern.sub(" ", stripped))
+                        has_struct = bool(re.search(r"[|│—–]|\s@\s|\s-\s|:\s", without_dates))
+                        has_role_or_org = bool(
+                            ROLE_WORDS.search(without_dates)
+                            or ORG_WORDS.search(without_dates)
+                            or ({w.lower().strip(".,;:()") for w in without_dates.split()} & CV_ROLE_WORDS)
+                        )
+                        if (
+                            not has_struct
+                            and not has_role_or_org
+                            and re.search(r"\b(?:from|during|between|spanning|covering|through)\s+" + DATE_RANGE, clean, re.I)
+                        ):
+                            is_wrapped_bullet = True
+            if is_wrapped_bullet:
+                prev_bullet_text = clean_cv_line(f"{prev_bullet_text} {clean}")
+                continue
+            boundaries.append(index)
+            in_bullet = False
+            prev_bullet_text = ""
+            continue
+        if in_bullet:
+            if clean[:1].islower() or not _looks_like_explicit_role_header_line(stripped, date_pattern):
+                prev_bullet_text = clean_cv_line(f"{prev_bullet_text} {clean}")
+            else:
+                in_bullet = False
+                prev_bullet_text = ""
     records: list[dict] = []
 
     def collect_bullets(segment: list[str]) -> list[str]:
@@ -1835,7 +2063,7 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
                 if current:
                     bullets.append(current)
                 current = clean_cv_line(marker.group(1))
-            elif current and len(current) < 220:
+            elif current and (len(current) < 220 or (clean[:1].islower() and len(current) < 460)):
                 current = clean_cv_line(current + " " + clean)
             elif current:
                 bullets.append(current)

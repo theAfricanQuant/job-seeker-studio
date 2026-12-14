@@ -194,6 +194,34 @@ EXPERIENCE_CASES = [
         1,
         2,
     ),
+    (
+        "wrapped bullet continuation with inline date before second role",
+        "Jane London\n\nWork Experience\n"
+        "Engineer | Example Org | 2022 – Present\n"
+        "• Ran a phased migration\n"
+        "during the Jan 2023 to Mar 2024 rollout\n"
+        "03/2019 – 01/2022\n"
+        "Senior Analyst | Other Org\n"
+        "• Built reporting tools.\n",
+        "Engineer",
+        "2022 – Present",
+        "Example Org",
+        1,
+        2,
+    ),
+    (
+        "wrapped bullet continuation starting with date range in single-role CV",
+        "Jane London\n\nWork Experience\n"
+        "Engineer | Example Org | 2022 – Present\n"
+        "• Ran a phased migration from\n"
+        "Jan 2023 to Mar 2024 across the billing stack\n"
+        "• Built payment services.\n",
+        "Engineer",
+        "2022 – Present",
+        "Example Org",
+        2,
+        1,
+    ),
 ]
 
 LANGUAGE_CASES = [
@@ -542,6 +570,46 @@ Software Engineer | Example Org | 2021 – Present \\
         if prof4["languages"] != expected_langs:
             failures.append(f"5-row language table PDF languages: got {prof4['languages']!r}, expected {expected_langs!r}")
 
+    # B4(3): Short-header 3-row 2-column 9.5pt PDF with 21pt gutter (right column width ~90.1pt < 100pt)
+    # must split cleanly and extract 1 role (`Analyst` @ `Acme`, `2021–2024`) and all 4 skills.
+    short_col_typ = temp_dir / "short_header_two_col.typ"
+    short_col_pdf = temp_dir / "short_header_two_col.pdf"
+    short_col_typ.write_text(
+        """#set page(paper: "a4", margin: (x: 18mm, y: 16mm))
+#set text(font: "DejaVu Sans", size: 9.5pt)
+
+#grid(
+  columns: (auto, auto),
+  gutter: 21pt,
+  [
+    *Technical Skills* \\
+    Python, SQL \\
+    Docker, Linux
+  ],
+  [
+    *Work Experience* \\
+    Analyst | Acme \\
+    2021–2024
+  ],
+)
+""",
+        encoding="utf-8",
+    )
+    ok5, err5 = app.compile_typst(short_col_typ, short_col_pdf)
+    if not ok5:
+        failures.append(f"short-header 3-row two-column PDF compile failed: {err5}")
+    else:
+        prof5 = app.parse_profile(app.extract_text(short_col_pdf))
+        if len(prof5["experiences"]) != 1:
+            failures.append(f"short-header 3-row two-column PDF roles expected 1, got {prof5['experiences']!r}")
+        else:
+            role5 = prof5["experiences"][0]
+            if (role5["title"], role5["subtitle"], role5["dates"]) != ("Analyst", "Acme", "2021–2024"):
+                failures.append(f"short-header 3-row two-column PDF role mismatch: {role5!r}")
+        for expected_skill in ("Python", "SQL", "Docker", "Linux"):
+            if expected_skill not in prof5["skills"]:
+                failures.append(f"short-header 3-row two-column PDF missing skill {expected_skill!r}: {prof5['skills']!r}")
+
 
 def check_compact_inline_pipe_and_markdown_cvs(app, failures: list[str]) -> None:
     compact_cv = (
@@ -676,6 +744,14 @@ def check_hard_text_fixtures(app, failures: list[str]) -> None:
     if len(glued["experiences"]) != 2 or glued["experiences"][0]["subtitle"] != "Kano Freight Services":
         failures.append(f"glued-career-history.txt roles: {glued['experiences']!r}")
 
+    caps_inline = app.parse_profile((hard_dir / "caps-name-inline-entry.txt").read_text(encoding="utf-8"))
+    if len(caps_inline["experiences"]) != 2 or (
+        caps_inline["experiences"][1]["title"],
+        caps_inline["experiences"][1]["subtitle"],
+        caps_inline["experiences"][1]["dates"],
+    ) != ("Chemist", "Delta Water Authority", "2013–2017"):
+        failures.append(f"caps-name-inline-entry.txt roles mismatch: {caps_inline['experiences']!r}")
+
 
 def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None:
     docx_path = temp_dir / "tab_break_fixture.docx"
@@ -683,6 +759,7 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
             xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"
+            xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
             xmlns:v="urn:schemas-microsoft-com:vml">
   <w:body>
     <w:p>
@@ -692,6 +769,9 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
         <mc:AlternateContent>
           <mc:Choice Requires="wps">
             <w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t>Madrid, Spain</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing>
+          </mc:Choice>
+          <mc:Choice Requires="wpg">
+            <w:drawing><wpg:wgp><wps:txbx><w:txbxContent><w:p><w:r><w:t>Madrid, Spain (Second Choice)</w:t></w:r></w:p></w:txbxContent></wps:txbx></wpg:wgp></w:drawing>
           </mc:Choice>
           <mc:Fallback>
             <w:pict><v:textbox><w:txbxContent><w:p><w:r><w:t>Madrid, Spain</w:t></w:r></w:p></w:txbxContent></v:textbox></w:pict>
@@ -704,8 +784,17 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
       <w:r>
         <w:t>Work Experience</w:t><w:br/>
         <w:t>Senior Backend Engineer</w:t><w:tab/><w:t>FinTech Iberia</w:t><w:tab/><w:t>Jan 2020 – Mar 2023</w:t><w:br/>
-        <w:t>• Built distributed payment services in Python.</w:t>
       </w:r>
+      <mc:AlternateContent>
+        <mc:Choice Requires="wps"><w:r><w:t>• Built distributed payment services in Python.</w:t></w:r></mc:Choice>
+        <mc:Choice Requires="wpg"><w:r><w:t>• Duplicate second choice bullet.</w:t></w:r></mc:Choice>
+        <mc:Fallback><w:r><w:t>• Fallback bullet.</w:t></w:r></mc:Fallback>
+      </mc:AlternateContent>
+    </w:p>
+    <w:p>
+      <mc:AlternateContent>
+        <mc:Fallback><w:r><w:t>Skills: Python, SQL</w:t></w:r></mc:Fallback>
+      </mc:AlternateContent>
     </w:p>
   </w:body>
 </w:document>"""
@@ -715,12 +804,18 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
     if "\t" not in extracted or "\n" not in extracted or "Jorge Gonzálezjorge" in extracted:
         failures.append(f".docx <w:tab/> or <w:br/> lost during extraction: {extracted!r}")
     if extracted.splitlines()[0].startswith("\t") or extracted.count("Madrid, Spain") != 1:
-        failures.append(f".docx <w:pPr><w:tabs> leaked or nested textbox duplicated: {extracted!r}")
+        failures.append(f".docx <w:pPr><w:tabs> leaked or multi-Choice textbox duplicated: {extracted!r}")
+    if "Second Choice" in extracted or "Duplicate second choice" in extracted or "Fallback bullet" in extracted:
+        failures.append(f".docx multi-Choice AlternateContent leaked non-first branch: {extracted!r}")
+    if "Skills: Python, SQL" not in extracted:
+        failures.append(f".docx AlternateContent without Choice failed to read Fallback: {extracted!r}")
     parsed = app.parse_profile(extracted)
     if parsed["name"] != "Jorge González" or parsed["email"] != "jorge.gonzalez@example.com" or parsed["location"] != "Madrid, Spain":
         failures.append(f".docx parsed header mismatch: {parsed!r}")
-    if len(parsed["experiences"]) != 1 or (parsed["experiences"][0]["title"], parsed["experiences"][0]["subtitle"], parsed["experiences"][0]["dates"]) != ("Senior Backend Engineer", "FinTech Iberia", "Jan 2020 – Mar 2023"):
+    if len(parsed["experiences"]) != 1 or (parsed["experiences"][0]["title"], parsed["experiences"][0]["subtitle"], parsed["experiences"][0]["dates"], parsed["experiences"][0]["bullets"]) != ("Senior Backend Engineer", "FinTech Iberia", "Jan 2020 – Mar 2023", ["Built distributed payment services in Python."]):
         failures.append(f".docx parsed experience mismatch: {parsed['experiences']!r}")
+    if "Python" not in parsed["skills"] or "SQL" not in parsed["skills"]:
+        failures.append(f".docx Fallback-only skills missing: {parsed['skills']!r}")
 
 
 def check_ai_network_guard(app, temp_dir: Path, failures: list[str]) -> None:
@@ -862,6 +957,20 @@ def main() -> None:
                     "Senior Analyst", "Other Org", "03/2019 – 01/2022", ["Built reporting tools."]
                 ):
                     failures.append(f"{label} role 2 mismatch: {second!r}")
+            if label == "wrapped bullet continuation with inline date before second role" and len(records) == 2:
+                if first["bullets"] != ["Ran a phased migration during the Jan 2023 to Mar 2024 rollout"]:
+                    failures.append(f"{label} role 1 bullets mismatch: {first['bullets']!r}")
+                second = records[1]
+                if (second["title"], second["subtitle"], second["dates"], second["bullets"]) != (
+                    "Senior Analyst", "Other Org", "03/2019 – 01/2022", ["Built reporting tools."]
+                ):
+                    failures.append(f"{label} role 2 mismatch: {second!r}")
+            if label == "wrapped bullet continuation starting with date range in single-role CV":
+                if first["bullets"] != [
+                    "Ran a phased migration from Jan 2023 to Mar 2024 across the billing stack",
+                    "Built payment services.",
+                ]:
+                    failures.append(f"{label} role 1 bullets mismatch: {first['bullets']!r}")
 
         ai_title, ai_org = ai_cannot_reverse_a_sound_role(app)
         if (ai_title, ai_org) != ("Data Scientist", "Acme Energy Ltd."):
