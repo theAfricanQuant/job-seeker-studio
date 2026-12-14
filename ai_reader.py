@@ -29,7 +29,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 ENDPOINT = "https://api.typesafe.ai/v1/systemone"
 MODEL = "jev-latest"
-DEFAULT_ENV_FILE = "/root/.hermes/.env"
 MAX_LINES = 160          # a bound on cost per CV; longer CVs are cut, not paid for
 WORKERS = 8
 TIMEOUT = 40
@@ -77,23 +76,36 @@ class Unavailable(RuntimeError):
     """Jev could not be reached or refused the request; callers fall back to the rules."""
 
 
+def _flag_enabled() -> bool:
+    return os.environ.get("FIELD_NOTES_AI", "").strip().lower() in {"1", "true", "on", "yes"}
+
+
 def api_key() -> str:
-    key = os.environ.get("TYPESAFE_API_KEY", "").strip()
-    if key:
-        return key
-    path = os.environ.get("FIELD_NOTES_AI_ENV", DEFAULT_ENV_FILE)
+    if "TYPESAFE_API_KEY" in os.environ:
+        return os.environ["TYPESAFE_API_KEY"].strip()
+    path = os.environ.get("FIELD_NOTES_AI_ENV", "").strip()
+    if not path:
+        return ""
     try:
-        for line in open(path, encoding="utf-8", errors="ignore"):
-            if line.strip().startswith("TYPESAFE_API_KEY="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
+        with open(path, encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped.startswith("export "):
+                    stripped = stripped[7:].strip()
+                if stripped.startswith("TYPESAFE_API_KEY="):
+                    return stripped.split("=", 1)[1].strip().strip('"').strip("'")
     except OSError:
         return ""
     return ""
 
 
-def enabled() -> bool:
-    flag = os.environ.get("FIELD_NOTES_AI", "").strip().lower()
-    return flag in {"1", "true", "on", "yes"} and bool(api_key())
+def enabled(key: str | None = None) -> bool:
+    if not _flag_enabled():
+        return False
+    resolved = (key if key is not None else api_key()).strip()
+    return bool(resolved)
 
 
 def _letters(value: str) -> str:
@@ -113,10 +125,13 @@ def split_heading_line(line: str) -> tuple[str, str] | None:
 
 
 def _post(state: dict, key: str, questions: dict | None = None) -> dict:
+    resolved_key = (key or "").strip()
+    if not enabled() or not resolved_key:
+        raise Unavailable("AI reader is disabled or missing TypeSafe API key")
     body = json.dumps({"state": state, "model": MODEL, "questions": questions or _QUESTION}).encode()
     request = urllib.request.Request(
         ENDPOINT, data=body,
-        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+        headers={"Authorization": "Bearer " + resolved_key, "Content-Type": "application/json"},
     )
     last: Exception | None = None
     for attempt in range(3):
@@ -140,6 +155,8 @@ def _post(state: dict, key: str, questions: dict | None = None) -> dict:
 
 
 def classify_line(text: str, above: str, below: str, key: str) -> tuple[str, float]:
+    if not enabled():
+        raise Unavailable("AI reader is disabled or missing TypeSafe API key")
     with _cache_lock:
         hit = _cache.get(text)
     if hit:
@@ -180,10 +197,13 @@ def merge_units(lines: list[str]) -> list[str]:
 
 def classify(lines: list[str], key: str | None = None) -> list[dict]:
     """Label every unit. Raises :class:`Unavailable` if too much of it failed."""
-    lines = merge_units(lines)
-    key = key or api_key()
-    if not key:
+    if not enabled():
+        raise Unavailable("FIELD_NOTES_AI is disabled or missing TypeSafe API key")
+    resolved_key = (key if key is not None else api_key()).strip()
+    if not resolved_key:
         raise Unavailable("no TypeSafe API key")
+    lines = merge_units(lines)
+    key = resolved_key
     todo = [index for index, line in enumerate(lines[:MAX_LINES]) if line.strip()]
     if not todo:
         raise Unavailable("nothing to read")
@@ -208,7 +228,12 @@ def classify(lines: list[str], key: str | None = None) -> list[dict]:
 
 def _ask(instructions: str, criteria: dict, state, key: str | None = None) -> tuple[str, float]:
     """One bounded Choice question. Returns (chosen option key, confidence)."""
-    payload = _post(state, key or api_key(), {"line_type": {"type": "choice", "instructions": instructions, "criteria": criteria}})
+    if not enabled():
+        raise Unavailable("FIELD_NOTES_AI is disabled or missing TypeSafe API key")
+    resolved_key = (key if key is not None else api_key()).strip()
+    if not resolved_key:
+        raise Unavailable("no TypeSafe API key")
+    payload = _post(state, resolved_key, {"line_type": {"type": "choice", "instructions": instructions, "criteria": criteria}})
     answer = payload["answers"]["line_type"]
     return str(answer["choice"]), float(answer.get("confidence", 0.0))
 
@@ -271,7 +296,7 @@ def header_choice(candidates: list[str], dates: str, key: str | None = None) -> 
 
 
 def clean_name_line(line: str) -> str:
-    """Strip a label the model's line may still carry: 'Name Ene Sandra Macharm' → 'Ene Sandra…'."""
+    """Strip a label the model's line may still carry: 'Name Sade Miriam Afolayan' → 'Sade Miriam…'."""
     value = re.sub(r"^\s*(?:full\s+name|name)\b\s*[:\-–]?\s*", "", line, flags=re.I)
     return re.sub(r"\s+", " ", value).strip(" ,;:|•·-")
 
@@ -282,7 +307,7 @@ def _plain_language(line: str) -> str:
     if not text:
         return ""
     text = re.sub(r"\s*\(([^)]*)\)\s*", lambda m: " — " + m.group(1).strip(), text, count=1)
-    text = re.sub(r"^\s*([A-Za-zÀ-ÿ ]{2,25}?)\s*[:—–]\s*(.+)$", r"\1 — \2", text)
+    text = re.sub(r"^\s*((?:[^\W\d_]| ){2,25}?)\s*[:—–]\s*(.+)$", r"\1 — \2", text)
     return re.sub(r"\s+", " ", text).strip()[:60]
 
 

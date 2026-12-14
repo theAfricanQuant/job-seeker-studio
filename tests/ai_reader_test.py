@@ -1,8 +1,8 @@
-"""Compare the three readers on real CVs and on layouts the rules were not tuned on.
+"""Compare the three readers on supplied CVs or the repository's sample layouts.
 
-    python3 tests/ai_reader_test.py [path ...]
+    uv run python tests/ai_reader_test.py [path ...]
 
-Default: the two real CVs, every sample in template_samples/pdfs, and every fixture in
+Default: every sample in template_samples/pdfs and every fixture in
 tests/fixtures/hard. Each input is read three ways — the rules, the model labelling every
 unit, and the hybrid — and the three readings are printed side by side.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -21,10 +22,6 @@ sys.modules["field_notes_app"] = app
 spec.loader.exec_module(app)
 import ai_reader  # noqa: E402
 
-REAL = [
-    Path("/root/.hermes/cache/documents/doc_bd7d94762df3_Core_CV.pdf"),
-    Path("/root/.hermes/cache/documents/doc_a41cbe54d716_CV__Ene Macharm_April 2023.pdf"),
-]
 RESULTS: list[dict] = []
 
 
@@ -90,12 +87,20 @@ def summary() -> None:
 
 def main() -> None:
     args = [Path(p) for p in sys.argv[1:]]
-    targets = args or (REAL
-                       + sorted((ROOT / "template_samples" / "pdfs").glob("*.pdf"))
+    targets = args or (sorted((ROOT / "template_samples" / "pdfs").glob("*.pdf"))
                        + sorted((ROOT / "tests" / "fixtures" / "hard").glob("*.txt")))
-    for path in targets:
-        if path.exists():
-            run(path)
+    with tempfile.TemporaryDirectory(prefix="field-notes-ai-reader-") as temporary:
+        temp_root = Path(temporary) / "local_data"
+        app.DATA_ROOT = temp_root
+        app.WORKSPACES_ROOT = temp_root / "workspaces"
+        app.UPLOADS = temp_root / "uploads"
+        app.DOCUMENTS = temp_root / "documents"
+        app.PROFILE_FILE = temp_root / "profile.json"
+        app.JOB_CACHE_FILE = temp_root / "job_matches.json"
+        app.ensure_data_directories()
+        for path in targets:
+            if path.exists():
+                run(path)
     summary()
 
 
