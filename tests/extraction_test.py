@@ -222,6 +222,19 @@ EXPERIENCE_CASES = [
         2,
         1,
     ),
+    (
+        "completed bullet followed by lowercase-initial eBay structured role header",
+        "Jane London\n\nWork Experience\n"
+        "Engineer | Example Org | 2022 – Present\n"
+        "• Built payment services.\n"
+        "eBay Inc. | Senior Analyst | 03/2019 – 01/2022\n"
+        "• Built marketplace reporting pipelines.\n",
+        "Engineer",
+        "2022 – Present",
+        "Example Org",
+        1,
+        2,
+    ),
 ]
 
 LANGUAGE_CASES = [
@@ -796,6 +809,24 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
         <mc:Fallback><w:r><w:t>Skills: Python, SQL</w:t></w:r></mc:Fallback>
       </mc:AlternateContent>
     </w:p>
+    <w:p>
+      <w:r>
+        <mc:AlternateContent>
+          <mc:Choice Requires="a14">
+            <w:drawing><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/></w:drawing>
+          </mc:Choice>
+          <mc:Choice Requires="wps">
+            <w:drawing><wps:txbx><w:txbxContent><w:p><w:r><w:t>Languages: Spanish (Native), English (Fluent)</w:t></w:r></w:p></w:txbxContent></wps:txbx></w:drawing>
+          </mc:Choice>
+          <mc:Choice Requires="wpg">
+            <w:drawing><wpg:wgp><wps:txbx><w:txbxContent><w:p><w:r><w:t>Languages: Spanish (Third Choice Duplicate)</w:t></w:r></w:p></w:txbxContent></wps:txbx></wpg:wgp></w:drawing>
+          </mc:Choice>
+          <mc:Fallback>
+            <w:pict><v:textbox><w:txbxContent><w:p><w:r><w:t>Languages: Spanish (Fallback)</w:t></w:r></w:p></w:txbxContent></v:textbox></w:pict>
+          </mc:Fallback>
+        </mc:AlternateContent>
+      </w:r>
+    </w:p>
   </w:body>
 </w:document>"""
     with zipfile.ZipFile(docx_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -807,6 +838,10 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
         failures.append(f".docx <w:pPr><w:tabs> leaked or multi-Choice textbox duplicated: {extracted!r}")
     if "Second Choice" in extracted or "Duplicate second choice" in extracted or "Fallback bullet" in extracted:
         failures.append(f".docx multi-Choice AlternateContent leaked non-first branch: {extracted!r}")
+    if extracted.count("Languages: Spanish (Native), English (Fluent)") != 1:
+        failures.append(f".docx empty first Choice failed to emit second Choice textbox once: {extracted!r}")
+    if "Third Choice Duplicate" in extracted or "Spanish (Fallback)" in extracted:
+        failures.append(f".docx empty first Choice leaked duplicate Choice or Fallback: {extracted!r}")
     if "Skills: Python, SQL" not in extracted:
         failures.append(f".docx AlternateContent without Choice failed to read Fallback: {extracted!r}")
     parsed = app.parse_profile(extracted)
@@ -816,6 +851,8 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
         failures.append(f".docx parsed experience mismatch: {parsed['experiences']!r}")
     if "Python" not in parsed["skills"] or "SQL" not in parsed["skills"]:
         failures.append(f".docx Fallback-only skills missing: {parsed['skills']!r}")
+    if parsed["languages"] != ["Spanish — native", "English — fluent"]:
+        failures.append(f".docx second-Choice languages mismatch: {parsed['languages']!r}")
 
 
 def check_ai_network_guard(app, temp_dir: Path, failures: list[str]) -> None:
@@ -971,6 +1008,17 @@ def main() -> None:
                     "Built payment services.",
                 ]:
                     failures.append(f"{label} role 1 bullets mismatch: {first['bullets']!r}")
+            if label == "completed bullet followed by lowercase-initial eBay structured role header" and len(records) == 2:
+                if first["bullets"] != ["Built payment services."]:
+                    failures.append(f"{label} role 1 bullets mismatch: {first['bullets']!r}")
+                second = records[1]
+                if (second["title"], second["subtitle"], second["dates"], second["bullets"]) != (
+                    "Senior Analyst",
+                    "eBay Inc.",
+                    "03/2019 – 01/2022",
+                    ["Built marketplace reporting pipelines."],
+                ):
+                    failures.append(f"{label} role 2 mismatch: {second!r}")
 
         ai_title, ai_org = ai_cannot_reverse_a_sound_role(app)
         if (ai_title, ai_org) != ("Data Scientist", "Acme Energy Ltd."):

@@ -296,6 +296,68 @@ def main() -> None:
                     [expected_bullet],
                 ), (section_key, rec)
 
+            # B2(a4): Editing ONLY organization to contain `|` (`"Example Org | Labs"`) on the `"Engineer | Research"`
+            # record preserves `title == "Engineer | Research"`, `subtitle == "Example Org | Labs"`,
+            # `dates == "2020–2023"`, and `location == "Leeds"`.
+            org_pipe_seed = call(
+                port,
+                "POST",
+                "/api/profile",
+                {
+                    "name": "Jane London",
+                    "experiences": [
+                        {
+                            "title": "Engineer | Research",
+                            "subtitle": "Example Org",
+                            "dates": "2020–2023",
+                            "location": "Leeds",
+                            "bullets": ["Built distributed research tooling."],
+                        }
+                    ],
+                    "projects": [
+                        {
+                            "title": "Engineer | Research",
+                            "subtitle": "Example Org",
+                            "dates": "2020–2023",
+                            "location": "Leeds",
+                            "bullets": ["Initial project milestone."],
+                        }
+                    ],
+                    "education": [
+                        {
+                            "title": "Engineer | Research",
+                            "subtitle": "Example Org",
+                            "dates": "2020–2023",
+                            "location": "Leeds",
+                            "bullets": ["Initial thesis note."],
+                        }
+                    ],
+                },
+                cookie=cookie,
+            )
+            assert org_pipe_seed[0] == 200
+            org_only_pipe_edit = {
+                **org_pipe_seed[1]["profile"],
+                "experience_text": "Engineer | Research | Example Org | Labs | 2020–2023 | Leeds\n- Built distributed research tooling.",
+                "project_text": "Engineer | Research | Example Org | Labs | 2020–2023 | Leeds\n- Initial project milestone.",
+                "education_text": "Engineer | Research | Example Org | Labs | 2020–2023 | Leeds\n- Initial thesis note.",
+            }
+            status, org_pipe_saved, _ = call(port, "POST", "/api/profile", org_only_pipe_edit, cookie=cookie)
+            assert status == 200, org_pipe_saved
+            for section_key, expected_bullet in (
+                ("experiences", "Built distributed research tooling."),
+                ("projects", "Initial project milestone."),
+                ("education", "Initial thesis note."),
+            ):
+                rec = org_pipe_saved["profile"][section_key][0]
+                assert (rec["title"], rec["subtitle"], rec["dates"], rec["location"], rec["bullets"]) == (
+                    "Engineer | Research",
+                    "Example Org | Labs",
+                    "2020–2023",
+                    "Leeds",
+                    [expected_bullet],
+                ), (section_key, rec)
+
             # General fallback in `normalize_records` when `len(parts) > 4` without any prior saved record.
             direct_pipe_parsed = app.normalize_records(
                 "Engineer | Research | Example Org | 2020–2023 | York\n- Standalone fallback bullet.",

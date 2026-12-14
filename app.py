@@ -275,22 +275,44 @@ def _match_existing_record_header(
             rest = fields[len(t_parts):]
             if len(s_parts) >= 2 and rest[:len(s_parts)] == s_parts and len(rest) >= len(s_parts) + 1:
                 tail = rest[len(s_parts):]
-                return (rec["title"], rec["subtitle"], tail[0], " | ".join(tail[1:]) if len(tail) > 1 else ""), idx
+                if tail[0] == rec["dates"] or _looks_like_record_date_field(tail[0]) or (
+                    len(tail) <= 2 and not (len(rest) >= 3 and (rest[-2] == rec["dates"] or _looks_like_record_date_field(rest[-2])))
+                ):
+                    return (rec["title"], rec["subtitle"], tail[0], " | ".join(tail[1:]) if len(tail) > 1 else ""), idx
             if len(rest) == 3:
+                if not rec.get("location") and rec["dates"] and rest[-1] == rec["dates"] and rest[-2] != rec["dates"]:
+                    return (rec["title"], " | ".join(rest[:-1]), rest[-1], ""), idx
                 return (rec["title"], rest[0], rest[1], rest[2]), idx
             if len(rest) == 2:
                 return (rec["title"], rest[0], rest[1], ""), idx
             if len(rest) == 1:
                 return (rec["title"], rest[0], "", ""), idx
-            if len(rest) > 3 and rest[0] == rec["subtitle"] and len(d_parts) == 1 and rest[1] == rec["dates"]:
-                return (rec["title"], rec["subtitle"], rec["dates"], " | ".join(rest[2:])), idx
-        if len(t_parts) >= 2 and len(fields) >= 5 and fields[-3] == rec["subtitle"] and (
+            if len(rest) > 3 and rest[:len(s_parts)] == s_parts and len(d_parts) == 1 and rec["dates"] and rest[len(s_parts)] == rec["dates"]:
+                return (rec["title"], rec["subtitle"], rec["dates"], " | ".join(rest[len(s_parts) + 1:])), idx
+            if len(rest) > 3 and (
+                rest[-2] == rec["dates"]
+                or rest[-1] == rec["location"]
+                or _looks_like_record_date_field(rest[-2])
+            ):
+                return (rec["title"], " | ".join(rest[:-2]), rest[-2], rest[-1]), idx
+        if len(t_parts) >= 2 and len(fields) >= 4 + len(s_parts) and fields[-2 - len(s_parts):-2] == s_parts and (
             fields[-2] == rec["dates"] or fields[-1] == rec["location"]
         ):
-            return (" | ".join(fields[:-3]), fields[-3], fields[-2], fields[-1]), idx
+            return (" | ".join(fields[:-2 - len(s_parts)]), rec["subtitle"], fields[-2], fields[-1]), idx
         if len(s_parts) >= 2 and len(t_parts) == 1 and fields[1:1 + len(s_parts)] == s_parts and len(fields) >= 2 + len(s_parts):
             tail = fields[1 + len(s_parts):]
             return (fields[0], rec["subtitle"], tail[0], " | ".join(tail[1:]) if len(tail) > 1 else ""), idx
+        if (
+            len(t_parts) == 1
+            and len(fields) >= 5
+            and rec["title"]
+            and fields[0] == rec["title"]
+            and rec["subtitle"]
+            and fields[1] == s_parts[0]
+            and fields[-3] != rec["subtitle"]
+            and (fields[-2] == rec["dates"] or fields[-1] == rec["location"])
+        ):
+            return (rec["title"], " | ".join(fields[1:-2]), fields[-2], fields[-1]), idx
     return None
 
 
@@ -910,14 +932,29 @@ def _extract_pdf_text(path: Path) -> str:
         raise ValueError("This PDF could not be read. Try a text-based PDF or a .docx/.txt CV.") from error
 
 
+def _branch_has_extractable_docx_text(branch: ElementTree.Element) -> bool:
+    inline_chunks: list[str] = []
+    _collect_docx_run(branch, inline_chunks)
+    _collect_docx_paragraph_chunks(branch, inline_chunks)
+    if "".join(inline_chunks).strip():
+        return True
+    for node in _iter_docx_paragraphs(branch):
+        para_chunks: list[str] = []
+        _collect_docx_paragraph_chunks(node, para_chunks)
+        if "".join(para_chunks).strip():
+            return True
+    return False
+
+
 def _select_alternate_content_branch(alt_elem: ElementTree.Element) -> ElementTree.Element | None:
-    """Per OOXML Markup Compatibility, pick the first mc:Choice branch, or mc:Fallback if none exists."""
+    """Pick the first mc:Choice branch that yields extractable text, or mc:Fallback if none does."""
     fallback: ElementTree.Element | None = None
     for child in alt_elem:
         child_tag = child.tag.rsplit("}", 1)[-1]
         if child_tag == "Choice":
-            return child
-        if child_tag == "Fallback" and fallback is None:
+            if _branch_has_extractable_docx_text(child):
+                return child
+        elif child_tag == "Fallback" and fallback is None:
             fallback = child
     return fallback
 
@@ -1801,6 +1838,35 @@ def institution_below(section: list[str], start: int) -> tuple[str, str]:
     return "", ""
 
 
+_CAMEL_BRAND_START_RE = re.compile(r"^[a-z]+[A-Z]\w*")
+
+
+def _starts_lowercase_prose(text: str) -> bool:
+    return bool(text) and text[0].islower() and not bool(_CAMEL_BRAND_START_RE.match(text))
+
+
+def _has_structured_header_delimiters(raw: str, date_pattern: re.Pattern) -> bool:
+    if "|" in raw or "│" in raw or "@" in EMAIL_RE.sub("", raw):
+        return True
+    without_dates = date_pattern.sub(" ", raw)
+    return "—" in without_dates
+
+
+def _looks_like_structured_dated_role_entry(raw: str, date_pattern: re.Pattern) -> bool:
+    if not date_pattern.search(raw):
+        return False
+    if _has_structured_header_delimiters(raw, date_pattern):
+        return True
+    without_dates = clean_cv_line(date_pattern.sub(" ", raw))
+    has_struct = bool(re.search(r"[|│—–]|\s@\s|\s-\s|:\s", without_dates))
+    has_role_or_org = bool(
+        ROLE_WORDS.search(without_dates)
+        or ORG_WORDS.search(without_dates)
+        or ({w.lower().strip(".,;:()") for w in without_dates.split()} & CV_ROLE_WORDS)
+    )
+    return has_struct and has_role_or_org
+
+
 def _has_undated_role_header_before_next_date(rows: list[str], start_idx: int) -> bool:
     for nxt in rows[start_idx:]:
         stripped = nxt.strip()
@@ -1838,7 +1904,10 @@ def absorb_bleed(rows: list[str]) -> list[str]:
             )
             if (
                 not governs_date
-                and (tail[:1].islower() or previous[-1:] in {",", "(", "-", "–", "—", ":"})
+                and not previous.endswith((".", "!", "?"))
+                and not _has_structured_header_delimiters(tail, DATE_PATTERN)
+                and not _looks_like_structured_dated_role_entry(line, DATE_PATTERN)
+                and (_starts_lowercase_prose(tail) or previous[-1:] in {",", "(", "-", "–", "—", ":"})
                 and _has_undated_role_header_before_next_date(rows, idx + 1)
             ):
                 joined_prev = clean_cv_line(f"{previous} {tail}")
@@ -1942,9 +2011,10 @@ def _is_pre_date_header_line(chunk: list[str], index: int, date_pattern: re.Patt
     cleaned = clean_cv_line(raw)
     if not cleaned or len(cleaned) > 120 or BULLET_RE.match(raw) or date_pattern.search(raw):
         return False
-    if not cleaned[:1].isupper() or cleaned.endswith(("!", "?")):
+    has_explicit_delim = _has_structured_header_delimiters(raw, date_pattern)
+    if not (cleaned[:1].isupper() or _CAMEL_BRAND_START_RE.match(cleaned) or has_explicit_delim) or cleaned.endswith(("!", "?")):
         return False
-    has_header_sep = bool(re.search(r"[|│—–]|\s@\s|\s-\s", cleaned))
+    has_header_sep = has_explicit_delim or bool(re.search(r"[|│—–]|\s@\s|\s-\s", cleaned))
     ends_abbrev = bool(re.search(r"(?:\b[A-Z]\.|Inc\.|Ltd\.|Corp\.|Co\.|LLC\.|PLC\.|S\.L\.|GmbH\.)$", cleaned, re.I))
     if cleaned.endswith(".") and not has_header_sep and not ends_abbrev:
         return False
@@ -1957,14 +2027,16 @@ def _is_pre_date_header_line(chunk: list[str], index: int, date_pattern: re.Patt
         if not has_org:
             prose_lower = [
                 w for w in words[1:]
-                if w[:1].islower() and w.lower() not in _HEADER_CONNECTORS and w.lower() not in CV_ROLE_WORDS
+                if _starts_lowercase_prose(w) and w.lower() not in _HEADER_CONNECTORS and w.lower() not in CV_ROLE_WORDS
             ]
             if len(prose_lower) >= 2:
                 return False
         had_prior_bullets = any(BULLET_RE.match(chunk[pos].strip()) for pos in range(lower_bound, index))
         if had_prior_bullets and not (has_org or has_role):
             # Allow a compact Title-Case proper noun company name (<=4 words) only when paired with a role header.
-            all_capitalized = len(words) <= 4 and all(w[:1].isupper() or w.lower() in _HEADER_CONNECTORS for w in words)
+            all_capitalized = len(words) <= 4 and all(
+                w[:1].isupper() or bool(_CAMEL_BRAND_START_RE.match(w)) or w.lower() in _HEADER_CONNECTORS for w in words
+            )
             prev_is_role = (
                 index > lower_bound
                 and not BULLET_RE.match(chunk[index - 1].strip())
@@ -2009,12 +2081,17 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
             continue
         if date_pattern.search(stripped):
             is_wrapped_bullet = False
-            if in_bullet and not _date_line_meta_location(stripped, date_pattern)[0]:
-                if clean[:1].islower():
+            if (
+                in_bullet
+                and not _date_line_meta_location(stripped, date_pattern)[0]
+                and not prev_bullet_text.endswith((".", "!", "?", ";"))
+                and not _looks_like_structured_dated_role_entry(stripped, date_pattern)
+            ):
+                if _starts_lowercase_prose(clean):
                     is_wrapped_bullet = True
-                elif not prev_bullet_text.endswith((".", "!", "?", ";")):
+                else:
                     lead = re.match(r"^(" + DATE_RANGE + r")(?:[),.;:]|\s)+(\S.*)$", clean, re.I)
-                    if lead and lead.group(2)[:1].islower():
+                    if lead and _starts_lowercase_prose(lead.group(2)):
                         is_wrapped_bullet = True
                     elif re.search(
                         r"(?:\(|\b(?:from|between|during|since|until|through|spanning|covering))\s*$",
@@ -2044,7 +2121,12 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
             prev_bullet_text = ""
             continue
         if in_bullet:
-            if clean[:1].islower() or not _looks_like_explicit_role_header_line(stripped, date_pattern):
+            is_undated_bullet_cont = (
+                not _has_structured_header_delimiters(stripped, date_pattern)
+                and not (prev_bullet_text.endswith((".", "!", "?", ";")) and bool(_CAMEL_BRAND_START_RE.match(clean)))
+                and (_starts_lowercase_prose(clean) or not _looks_like_explicit_role_header_line(stripped, date_pattern))
+            )
+            if is_undated_bullet_cont:
                 prev_bullet_text = clean_cv_line(f"{prev_bullet_text} {clean}")
             else:
                 in_bullet = False
@@ -2184,7 +2266,7 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
             if bordered is not None:
                 bordered_header = True
                 header_index = bordered
-                while header_index > 1 and clean_cv_line(segment[header_index])[:1].islower():
+                while header_index > 1 and _starts_lowercase_prose(clean_cv_line(segment[header_index])):
                     header_index -= 1   # the title cell wrapped onto the line above
             else:
                 header_index = next(
@@ -2204,7 +2286,7 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
             unclosed_paren = " ".join(header_lines).count("(") > " ".join(header_lines).count(")") and ")" in segment[cursor]
             wraps = (
                 unclosed_paren
-                or following_line[:1].islower()
+                or _starts_lowercase_prose(following_line)
                 or bool(re.search(r"[|│&,–—/]\s*$|\b(?:and|of|the|in|for|with|to|by|at)\s*$", previous_raw, re.I))
                 or bool(re.search(r"[|│&,–—/]\s*$|\b(?:and|of|the|in|for|with|to|by|at)\s*$", previous_no_date, re.I))
             )
