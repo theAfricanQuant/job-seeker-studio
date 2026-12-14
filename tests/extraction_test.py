@@ -726,6 +726,14 @@ def check_company_description_before_dated_header(app, temp_dir: Path, failures:
         ("Operations Analyst", "adidas AG", first_date, "", [description, first_bullet]),
         prior_role,
     ])
+    check_experience_text_and_pdf(app, temp_dir, failures, "wrapped_parenthetical_employer", [
+        first_date,
+        "Operations Analyst | Tech Group (joint venture with",
+        f"{description})",
+        f"• {first_bullet}",
+    ], [
+        ("Operations Analyst", f"Tech Group (joint venture with {description})", first_date, "", [first_bullet]),
+    ])
 
 
 def check_compact_inline_pipe_and_markdown_cvs(app, failures: list[str]) -> None:

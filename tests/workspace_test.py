@@ -471,23 +471,23 @@ def main() -> None:
                     ["Built distributed research tooling."],
                 ), (old_dates, new_dates, rec)
 
-            # Pipe-separated dates can include a single year alongside full ranges.
+            # Pipe-separated dates can include a single year alongside full ranges, even when location changes.
             date_edits = (
                 ("2020–2021 | 2022–2024", [
-                    (old_dates, location)
+                    (old_dates, location, location)
                     for old_dates in ("", "2020–2021", "2022–2024")
                     for location in ("", "Leeds | York")
                 ]),
-                ("2018 | 2020–2023", [("2018", "Leeds")]),
+                ("2018 | 2020–2023", [("2018", "Leeds", "Leeds"), ("2018", "Leeds", "York")]),
             )
             for new_dates, prior_fields in date_edits:
-                for old_dates, location in prior_fields:
+                for old_dates, old_location, new_location in prior_fields:
                     status, saved, _ = call(
                         port, "POST", "/api/profile",
                         {"experiences": [{
                             **anchor_existing,
                             "dates": old_dates,
-                            "location": location,
+                            "location": old_location,
                             "bullets": ["Built distributed research tooling."],
                         }]},
                         cookie=cookie,
@@ -496,7 +496,7 @@ def main() -> None:
                     status, edited, _ = call(
                         port, "POST", "/api/profile",
                         {"experience_text": (
-                            f"Engineer | Research | Example Org | Labs | {new_dates} | {location}\n"
+                            f"Engineer | Research | Example Org | Labs | {new_dates} | {new_location}\n"
                             "- Built distributed research tooling."
                         )},
                         cookie=cookie,
@@ -506,7 +506,8 @@ def main() -> None:
                     assert rec == {
                         **saved["profile"]["experiences"][0],
                         "dates": new_dates,
-                    }, (old_dates, location, rec)
+                        "location": new_location,
+                    }, (old_dates, old_location, new_location, rec)
 
             # General fallback in `normalize_records` when `len(parts) > 4` without any prior saved record.
             direct_pipe_parsed = app.normalize_records(

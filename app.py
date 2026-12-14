@@ -283,11 +283,21 @@ def _parse_edited_header_against_existing(header_line: str, existing: dict) -> t
         if len(date_parts) > 1 and all(_RECORD_DATE_PART_PATTERN.fullmatch(part.strip()) for part in date_parts):
             return (t0, o0, edited_dates, l0)
 
-    # 1. Location edited (t0, o0, d0 unchanged)
+    # 1. Location edited, possibly after an extension of the existing dates.
     if tc and oc and (dc or " |  | " in f"{tc} | {oc} | {dc} | "):
         prefix = f"{tc} | {oc} | {dc} | "
         if header.startswith(prefix):
-            return (t0, o0, d0, header[len(prefix):].strip())
+            tail = header[len(prefix):].split(" | ")
+            location_start = 0
+            if dc:
+                # Keep at least one field for the location, which can itself contain pipes.
+                for part in tail[:-1]:
+                    if not _RECORD_DATE_PART_PATTERN.fullmatch(part):
+                        break
+                    location_start += 1
+            dates = " | ".join([d0, *tail[:location_start]])
+            location = " | ".join(tail[location_start:]).strip()
+            return (t0, o0, dates, location)
         if lc and dc and header == f"{tc} | {oc} | {dc}":
             return (t0, o0, d0, "")
 
@@ -2431,13 +2441,16 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
         cursor = header_index + 1
         while cursor < len(segment) and not BULLET_RE.match(segment[cursor].strip()):
             following_line = clean_cv_line(segment[cursor])
-            if not following_line or _looks_like_dashed_company_description(following_line):
+            joined_headers = " ".join(header_lines)
+            closes_parenthesis = joined_headers.count("(") > joined_headers.count(")") and ")" in following_line
+            if not following_line or (
+                not closes_parenthesis and _looks_like_dashed_company_description(following_line)
+            ):
                 break
             previous_raw = segment[cursor - 1].strip()
             previous_no_date = date_pattern.sub(" ", previous_raw).strip(" ·|,-")
-            unclosed_paren = " ".join(header_lines).count("(") > " ".join(header_lines).count(")") and ")" in segment[cursor]
             wraps = (
-                unclosed_paren
+                closes_parenthesis
                 or _starts_lowercase_prose(following_line)
                 or bool(re.search(r"[|│&,–—/]\s*$|\b(?:and|of|the|in|for|with|to|by|at)\s*$", previous_raw, re.I))
                 or bool(re.search(r"[|│&,–—/]\s*$|\b(?:and|of|the|in|for|with|to|by|at)\s*$", previous_no_date, re.I))
@@ -2452,7 +2465,6 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
             )
             if date_led_employer_first and ROLE_CONTINUATION.match(following_line):
                 wraps = True
-            joined_headers = " ".join(header_lines)
             pipe_complete = len([part for part in re.split(r"[|│]", joined_headers) if clean_cv_line(part)]) >= 2
             if not wraps and (
                 not bordered_header                      # a title cell that spans lines
