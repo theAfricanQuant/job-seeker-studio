@@ -444,6 +444,33 @@ def main() -> None:
                 anchor_existing,
             ) == ("Principal | Staff", "Example Org | Labs", "2020–2023", "Leeds | York")
 
+            for old_dates, new_dates in (("2020–2023", ""), ("", ""), ("2020–2023", "2021–2024")):
+                status, saved, _ = call(
+                    port, "POST", "/api/profile",
+                    {"experiences": [{
+                        **anchor_existing,
+                        "dates": old_dates,
+                        "location": "Leeds",
+                        "bullets": ["Built distributed research tooling."],
+                    }]},
+                    cookie=cookie,
+                )
+                assert status == 200, saved
+                status, edited, _ = call(
+                    port, "POST", "/api/profile",
+                    {"experience_text": (
+                        f"Engineer | Research | Example Org | Labs | Core | {new_dates} | Leeds\n"
+                        "- Built distributed research tooling."
+                    )},
+                    cookie=cookie,
+                )
+                assert status == 200, edited
+                rec, = edited["profile"]["experiences"]
+                assert (rec["title"], rec["subtitle"], rec["dates"], rec["location"], rec["bullets"]) == (
+                    "Engineer | Research", "Example Org | Labs | Core", new_dates, "Leeds",
+                    ["Built distributed research tooling."],
+                ), (old_dates, new_dates, rec)
+
             # General fallback in `normalize_records` when `len(parts) > 4` without any prior saved record.
             direct_pipe_parsed = app.normalize_records(
                 "Engineer | Research | Example Org | 2020–2023 | York\n- Standalone fallback bullet.",

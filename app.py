@@ -257,7 +257,7 @@ def _canonical_pipe_line(value: str) -> str:
 
 
 def _parse_edited_header_against_existing(header_line: str, existing: dict) -> tuple[str, str, str, str] | None:
-    """Anchor-match single-slot edits against an existing 4-slot record header before generic pipe splitting."""
+    """Anchor edits against an existing four-slot record header before generic pipe splitting."""
     t0 = str(existing.get("title", "")).strip()
     o0 = str(existing.get("subtitle", existing.get("company", existing.get("organization", "")))).strip()
     d0 = str(existing.get("dates", "")).strip()
@@ -282,36 +282,23 @@ def _parse_edited_header_against_existing(header_line: str, existing: dict) -> t
         if lc and dc and header == f"{tc} | {oc} | {dc}":
             return (t0, o0, d0, "")
 
-    # 2. Dates edited (t0, o0, l0 unchanged)
-    if tc and oc:
-        prefix = f"{tc} | {oc} | "
-        if lc:
-            suffix = f" | {lc}"
-            if header.startswith(prefix) and header.endswith(suffix) and len(prefix) <= len(header) - len(suffix):
-                middle = header[len(prefix):len(header) - len(suffix)].strip()
-                if not (dc and middle.endswith(f" | {dc}")):
-                    return (t0, o0, middle, l0)
-        else:
-            if header.startswith(prefix) and header.endswith(" | ") and len(prefix) <= len(header) - 3:
-                middle = header[len(prefix):len(header) - 3].strip()
-                if "|" not in middle:
-                    return (t0, o0, middle, "")
-            elif header.startswith(prefix):
-                middle = header[len(prefix):].strip()
-                if "|" not in middle:
-                    return (t0, o0, middle, "")
-
-    # 3. Organization edited (t0, d0, l0 unchanged)
-    if tc and (dc or lc):
+    # 2. Organization or dates edited (title and location unchanged)
+    if tc:
         prefix = f"{tc} | "
-        suffixes = (f" | {dc} | {lc}",) if lc else (f" | {dc} | ", f" | {dc}")
-        for suffix in suffixes:
-            if header.startswith(prefix) and header.endswith(suffix) and len(prefix) <= len(header) - len(suffix):
-                middle = header[len(prefix):len(header) - len(suffix)].strip()
-                if not (oc and middle.endswith(f" | {oc}") and "|" not in tc):
-                    return (t0, middle, d0, l0)
+        location_suffix = f" | {lc}"
+        if header.startswith(prefix) and (not lc or header.endswith(location_suffix)):
+            middle = header[len(prefix):].removesuffix(location_suffix)
+            date_suffix = f" | {dc}"
+            if dc and middle.endswith(date_suffix):
+                organization, separator, dates = middle.removesuffix(date_suffix), " | ", d0
+            else:
+                organization, separator, dates = middle.rpartition(" | ")
+            title_extended = dates == d0 and oc and organization.endswith(f" | {oc}") and "|" not in tc
+            has_middle_anchor = oc or (dates == d0 and (dc or lc))
+            if separator and has_middle_anchor and not title_extended:
+                return (t0, o0 if organization == oc else organization, dates, l0)
 
-    # 4. Title edited (o0, d0, l0 unchanged)
+    # 3. Title edited (o0, d0, l0 unchanged)
     if oc and (dc or lc):
         suffixes = (f" | {oc} | {dc} | {lc}",) if lc else (f" | {oc} | {dc} | ", f" | {oc} | {dc}")
         for suffix in suffixes:
@@ -2043,11 +2030,27 @@ _HEADER_CONNECTORS = frozenset({
 })
 
 
+def _has_dashed_role_header_parts(text: str) -> bool:
+    parts = re.split(r"\s*[—–]\s*", text, maxsplit=1)
+    if len(parts) != 2 or not all(parts):
+        return False
+    employer, role = parts
+    suffix = employer.split()[-1].rstrip(".")
+    return (
+        (role[0].isupper() and bool(ROLE_WORDS.match(role)))
+        or (suffix[:1].isupper() and bool(ORG_WORDS.fullmatch(suffix)))
+    )
+
+
 def _looks_like_explicit_role_header_line(raw: str, date_pattern: re.Pattern) -> bool:
     cleaned = clean_cv_line(raw)
     if not cleaned or len(cleaned) > 130 or BULLET_RE.match(raw) or date_pattern.search(raw):
         return False
-    if _starts_lowercase_prose(cleaned) and not _has_structured_header_delimiters(raw, date_pattern):
+    if (
+        _starts_lowercase_prose(cleaned)
+        and not _has_structured_header_delimiters(raw, date_pattern)
+        and not _has_dashed_role_header_parts(cleaned)
+    ):
         return False
     if _ACHIEVEMENT_VERB_RE.match(cleaned) or cleaned.endswith(("!", "?", ";")):
         return False
@@ -2115,7 +2118,10 @@ def _is_pre_date_header_line(chunk: list[str], index: int, date_pattern: re.Patt
     if not cleaned or len(cleaned) > 120 or BULLET_RE.match(raw) or date_pattern.search(raw):
         return False
     has_explicit_delim = _has_structured_header_delimiters(raw, date_pattern)
-    if not (cleaned[:1].isupper() or _CAMEL_BRAND_START_RE.match(cleaned) or has_explicit_delim) or cleaned.endswith(("!", "?")):
+    if not (
+        cleaned[0].isupper() or _CAMEL_BRAND_START_RE.match(cleaned)
+        or has_explicit_delim or _has_dashed_role_header_parts(cleaned)
+    ) or cleaned.endswith(("!", "?")):
         return False
     has_header_sep = has_explicit_delim or bool(re.search(r"[|│—–]|\s@\s|\s-\s", cleaned))
     if _ends_sentence_punctuation(cleaned) and not has_explicit_delim:
@@ -2227,7 +2233,7 @@ def parse_work_experience(lines: list[str]) -> list[dict]:
             is_undated_bullet_cont = (
                 not _has_structured_header_delimiters(stripped, date_pattern)
                 and not (_ends_sentence_punctuation(prev_bullet_text) and bool(_CAMEL_BRAND_START_RE.match(clean)))
-                and (_starts_lowercase_prose(clean) or not _looks_like_explicit_role_header_line(stripped, date_pattern))
+                and not _looks_like_explicit_role_header_line(stripped, date_pattern)
             )
             if is_undated_bullet_cont:
                 prev_bullet_text = clean_cv_line(f"{prev_bullet_text} {clean}")

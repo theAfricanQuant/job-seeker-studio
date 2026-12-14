@@ -1066,6 +1066,21 @@ def main() -> None:
                 ]:
                     failures.append(f"{label} role 1 bullets mismatch: {first['bullets']!r}")
 
+        adidas_cv = (
+            "Jane London\n\nWork Experience\n"
+            "Engineer | Example Org | 2022 – Present\n"
+            "• Built payment services.\n"
+            "adidas AG — Senior Analyst\n"
+            "03/2019 – 01/2022\n"
+            "• Built reporting tools.\n"
+        )
+        adidas_roles = app.parse_profile(adidas_cv)["experiences"]
+        if [(r["title"], r["subtitle"], r["dates"], r["bullets"]) for r in adidas_roles] != [
+            ("Engineer", "Example Org", "2022 – Present", ["Built payment services."]),
+            ("Senior Analyst", "adidas AG", "03/2019 – 01/2022", ["Built reporting tools."]),
+        ]:
+            failures.append(f"lowercase adidas role before a standalone date was misparsed: {adidas_roles!r}")
+
         for abbrev in (
             "Inc.", "Ltd.", "Corp.", "Co.", "GmbH.", "Dr.", "Prof.", "Mr.", "Mrs.",
             "Ms.", "Jr.", "Sr.", "St.", "vs.", "etc.", "e.g.", "i.e.", "U.S.", "U.K.",
