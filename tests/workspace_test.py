@@ -471,6 +471,36 @@ def main() -> None:
                     ["Built distributed research tooling."],
                 ), (old_dates, new_dates, rec)
 
+            # The prior dates can be blank or match either end of the new date field.
+            new_dates = "2020–2021 | 2022–2024"
+            for old_dates in ("", "2020–2021", "2022–2024"):
+                for location in ("", "Leeds | York"):
+                    status, saved, _ = call(
+                        port, "POST", "/api/profile",
+                        {"experiences": [{
+                            **anchor_existing,
+                            "dates": old_dates,
+                            "location": location,
+                            "bullets": ["Built distributed research tooling."],
+                        }]},
+                        cookie=cookie,
+                    )
+                    assert status == 200, saved
+                    status, edited, _ = call(
+                        port, "POST", "/api/profile",
+                        {"experience_text": (
+                            f"Engineer | Research | Example Org | Labs | {new_dates} | {location}\n"
+                            "- Built distributed research tooling."
+                        )},
+                        cookie=cookie,
+                    )
+                    assert status == 200, edited
+                    rec, = edited["profile"]["experiences"]
+                    assert rec == {
+                        **saved["profile"]["experiences"][0],
+                        "dates": new_dates,
+                    }, (old_dates, location, rec)
+
             # General fallback in `normalize_records` when `len(parts) > 4` without any prior saved record.
             direct_pipe_parsed = app.normalize_records(
                 "Engineer | Research | Example Org | 2020–2023 | York\n- Standalone fallback bullet.",

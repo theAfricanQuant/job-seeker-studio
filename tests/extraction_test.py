@@ -651,6 +651,41 @@ Software Engineer | Example Org | 2021 – Present \\
                 failures.append(f"short-header 3-row two-column PDF missing skill {expected_skill!r}: {prof5['skills']!r}")
 
 
+def check_wrapped_bullet_before_dated_header(app, temp_dir: Path, failures: list[str]) -> None:
+    lines = [
+        "Jane London",
+        "Work Experience",
+        "Engineer | Example Org | 2022 – Present",
+        "• Coordinated delivery with several suppliers,",
+        "including adidas AG — a key regional partner",
+        "Senior Analyst | Prior Org",
+        "03/2019 – 01/2022",
+        "• Built reporting tools.",
+    ]
+    expected = [
+        ("Engineer", "Example Org", "2022 – Present", [
+            "Coordinated delivery with several suppliers, including adidas AG — a key regional partner",
+        ]),
+        ("Senior Analyst", "Prior Org", "03/2019 – 01/2022", ["Built reporting tools."]),
+    ]
+    typst_source = temp_dir / "wrapped_bullet.typ"
+    pdf_output = temp_dir / "wrapped_bullet.pdf"
+    typst_source.write_text(
+        '\n'.join(f'#text(font: "DejaVu Sans")[{line}] #linebreak()' for line in lines), encoding="utf-8"
+    )
+    compiled, error = app.compile_typst(typst_source, pdf_output)
+    if not compiled:
+        failures.append(f"wrapped bullet PDF compile failed: {error}")
+    inputs = [("pasted text", "\n".join(lines))]
+    if compiled:
+        inputs.append(("PDF extract", app.extract_text(pdf_output)))
+    for label, body in inputs:
+        roles = app.parse_profile(body)["experiences"]
+        got = [(r["title"], r["subtitle"], r["dates"], r["bullets"]) for r in roles]
+        if got != expected:
+            failures.append(f"{label} misplaced a wrapped bullet before a dated header: {got!r}")
+
+
 def check_compact_inline_pipe_and_markdown_cvs(app, failures: list[str]) -> None:
     compact_cv = (
         "Jorge Gonza\u0301lez|jorge.gonzalez@example.com|+34 600 123 456|Madrid\n"
@@ -1179,6 +1214,7 @@ def main() -> None:
                 failures.append(f"{fixture.name}: roles, education or languages came back empty")
 
         check_two_column_pdf(app, temp_dir, failures)
+        check_wrapped_bullet_before_dated_header(app, temp_dir, failures)
         check_compact_inline_pipe_and_markdown_cvs(app, failures)
         check_hard_text_fixtures(app, failures)
         check_docx_tabs_and_breaks(app, temp_dir, failures)

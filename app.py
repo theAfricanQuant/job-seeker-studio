@@ -274,6 +274,14 @@ def _parse_edited_header_against_existing(header_line: str, existing: dict) -> t
     if header == full_existing or (not lc and dc and header == f"{tc} | {oc} | {dc}"):
         return (t0, o0, d0, l0)
 
+    # Multiple date ranges can contain the old dates, so check the unchanged fields first.
+    title_org_prefix = f"{tc} | {oc} | "
+    location_suffix = f" | {lc}"
+    if header.startswith(title_org_prefix) and (not lc or header.endswith(location_suffix)):
+        edited_dates = header[len(title_org_prefix):].removesuffix(location_suffix)
+        if "|" in edited_dates and all(DATE_PATTERN.fullmatch(part.strip()) for part in edited_dates.split("|")):
+            return (t0, o0, edited_dates, l0)
+
     # 1. Location edited (t0, o0, d0 unchanged)
     if tc and oc and (dc or " |  | " in f"{tc} | {oc} | {dc} | "):
         prefix = f"{tc} | {oc} | {dc} | "
@@ -285,7 +293,6 @@ def _parse_edited_header_against_existing(header_line: str, existing: dict) -> t
     # 2. Organization or dates edited (title and location unchanged)
     if tc:
         prefix = f"{tc} | "
-        location_suffix = f" | {lc}"
         if header.startswith(prefix) and (not lc or header.endswith(location_suffix)):
             middle = header[len(prefix):].removesuffix(location_suffix)
             date_suffix = f" | {dc}"
@@ -2036,9 +2043,15 @@ def _has_dashed_role_header_parts(text: str) -> bool:
         return False
     employer, role = parts
     suffix = employer.split()[-1].rstrip(".")
+    starts_with_role = bool(ROLE_WORDS.match(role))
+    # A company suffix can also appear before an aside in a wrapped bullet.
     return (
-        (role[0].isupper() and bool(ROLE_WORDS.match(role)))
-        or (suffix[:1].isupper() and bool(ORG_WORDS.fullmatch(suffix)))
+        (role[0].isupper() and starts_with_role)
+        or (
+            suffix[:1].isupper()
+            and bool(ORG_WORDS.fullmatch(suffix))
+            and (role[0].isupper() or starts_with_role)
+        )
     )
 
 
