@@ -68,10 +68,9 @@ def main() -> None:
             status, profile, _ = call(port, "GET", "/api/profile", cookie=cookie)
             assert status == 200 and profile["name"] == "Candidate A"
 
-            # Verify POST /api/import-text end-to-end with pasted Markdown CV.
-            markdown_cv = (
-                "# Inés Valdés\n"
-                "**Senior Backend Engineer** | [Email](mailto:ines.valdes@example.com) | [Call](tel:+1-202-555-0142) | Madrid, Spain\n\n"
+            # Markdown imports retain both the contact targets and the visible name.
+            markdown_body = (
+                "[Call](tel:+1-202-555-0142) | Madrid, Spain\n\n"
                 "## Skills\n"
                 "- `Python`, `FastAPI`, `PostgreSQL`\n\n"
                 "## Work Experience\n"
@@ -80,38 +79,42 @@ def main() -> None:
                 "## Education\n"
                 "- MSc Computer Science | Universidad Politécnica de Madrid | 2016 - 2018\n"
             )
-            status, imported, _ = call(port, "POST", "/api/import-text", {"text": markdown_cv, "filename": "pasted-cv.md"}, cookie=cookie)
-            assert status == 200, imported
-            assert imported["profile"]["name"] == "Inés Valdés", imported
-            assert imported["profile"]["uploaded_file"] == "pasted-cv.md"
-            assert len(imported["profile"]["experiences"]) == 1
-            assert imported["profile"]["experiences"][0]["title"] == "Senior Backend Engineer"
-            assert imported["profile"]["experiences"][0]["subtitle"] == "FinTech Iberia"
-            assert "extracted_text" in imported and "Senior Backend Engineer | FinTech Iberia" in imported["extracted_text"]
-            assert "warning" in imported and imported["warning"] == ""
+            markdown_cv = (
+                "# Inés Valdés\n"
+                "**Senior Backend Engineer** | [Email](mailto:ines.valdes@example.com) | "
+                + markdown_body
+            )
+            linked_name_cv = "# [Inés Valdés](mailto:ines.valdes@example.com)\n" + markdown_body
+            encoded_cv = base64.b64encode(markdown_cv.encode("utf-8")).decode("ascii")
+            for text_cv in (markdown_cv, linked_name_cv):
+                encoded = base64.b64encode(text_cv.encode("utf-8")).decode("ascii")
+                filename = "candidate.md"
+                upload = {"name": filename, "content": encoded}
+                for route, payload in (
+                    ("/api/import-text", {"text": text_cv, "filename": filename}),
+                    ("/api/upload", upload),
+                    ("/api/cv", upload),
+                ):
+                    status, result, _ = call(port, "POST", route, payload, cookie=cookie)
+                    assert status == 200, (route, result)
+                    candidate = result["profile"]
+                    assert candidate["name"] == "Inés Valdés", (route, result)
+                    assert candidate["email"] == "ines.valdes@example.com", (route, result)
+                    assert candidate["phone"] == "+1-202-555-0142", (route, result)
+                    assert candidate["uploaded_file"] == filename
+                    role, = candidate["experiences"]
+                    assert (role["title"], role["subtitle"]) == ("Senior Backend Engineer", "FinTech Iberia")
+                    assert "Inés Valdés" in result["extracted_text"]
+                    assert "mailto:ines.valdes@example.com" in result["extracted_text"]
+                    assert "tel:+1-202-555-0142" in result["extracted_text"]
+                    assert "Senior Backend Engineer | FinTech Iberia" in result["extracted_text"]
+                    assert result["warning"] == "" and result["reader"] == "rules" and "message" in result
 
             # Verify empty and oversized text imports return HTTP 400.
             status, empty_err, _ = call(port, "POST", "/api/import-text", {"text": "   "}, cookie=cookie)
             assert status == 400 and "error" in empty_err
             status, huge_err, _ = call(port, "POST", "/api/import-text", {"text": "a" * (app.MAX_IMPORT_TEXT_BYTES + 10)}, cookie=cookie)
             assert status == 400 and "error" in huge_err
-
-            # Verify POST /api/upload and POST /api/cv return `extracted_text` alongside `profile`.
-            encoded_cv = base64.b64encode(markdown_cv.encode("utf-8")).decode("ascii")
-            markdown_results = [imported]
-            for upload_route in ("/api/upload", "/api/cv"):
-                status, uploaded, _ = call(port, "POST", upload_route, {"name": "candidate.md", "content": encoded_cv}, cookie=cookie)
-                assert status == 200, (upload_route, uploaded)
-                assert uploaded["profile"]["name"] == "Inés Valdés"
-                assert "extracted_text" in uploaded and "Inés Valdés" in uploaded["extracted_text"]
-                assert uploaded["reader"] == "rules" and "message" in uploaded
-                markdown_results.append(uploaded)
-
-            for result in markdown_results:
-                assert result["profile"]["email"] == "ines.valdes@example.com", result
-                assert result["profile"]["phone"] == "+1-202-555-0142", result
-                assert "mailto:ines.valdes@example.com" in result["extracted_text"]
-                assert "tel:+1-202-555-0142" in result["extracted_text"]
 
             # Verify write_profile() `*_text` edit persistence when stale arrays coexist in payload.
             status, before_edit, _ = call(port, "GET", "/api/profile", cookie=cookie)
@@ -486,6 +489,8 @@ def main() -> None:
                     for location in ("", "Leeds | York")
                 ] + [("", "Leeds", "Sydney")]),
                 ("2018 | 2020–2023", [("", "Leeds", "York"), ("2018", "Leeds", "Leeds"), ("2018", "Leeds", "York")]),
+                ("2018 | Jan 2020", [("2018", "Leeds", "Leeds"), ("2018", "Leeds", "York")]),
+                ("2018 | 2019", [("2018", "", "")]),
                 ("2018", [("2018", location, "2000 | Sydney") for location in ("Leeds", "Sydney")]),
             )
             for new_dates, prior_fields in date_edits:

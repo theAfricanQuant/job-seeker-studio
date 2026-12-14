@@ -280,12 +280,15 @@ def _parse_edited_header_against_existing(header_line: str, existing: dict) -> t
         prefix = f"{title_org_prefix}{dc} | "
         if header.startswith(prefix):
             tail = header[len(prefix):].split(" | ")
+            if dc and not lc and all(_RECORD_DATE_PART_PATTERN.fullmatch(part) for part in tail):
+                tail.append("")  # The trailing location slot can be omitted from a text edit.
             location_start = 0
-            for part in tail[:-1]:
-                # Require a full range here. A bare year can be a postcode in the new location.
-                if not dc or not DATE_PATTERN.fullmatch(part):
+            for index, part in enumerate(tail[:-1], start=1):
+                if not dc or not _RECORD_DATE_PART_PATTERN.fullmatch(part):
                     break
-                location_start += 1
+                # Leave trailing bare years with a location unless a later date anchors them.
+                if not tail[-1] or not part.isdecimal():
+                    location_start = index
             dates = " | ".join([d0, *tail[:location_start]])
             location = " | ".join(tail[location_start:]).strip()
             return (t0, o0, dates, location)
@@ -1267,7 +1270,7 @@ def normalize_cv_text(text: str) -> str:
         if not in_code_fence:
             line = re.sub(r"^#{1,6}\s+", "", line)
             line = re.sub(r"^(?:[*•●○◦▪▫‣]|[-–—](?=\s))\s+", "• ", line)
-            line = re.sub(r"\[[^\[\]\n]+\]\(<?((?:mailto|tel):[^()<>\s]+)>?\)", r"\1", line, flags=re.I)
+            line = re.sub(r"\[([^\[\]\n]+)\]\(<?((?:mailto|tel):[^()<>\s]+)>?\)", r"\1 (\2)", line, flags=re.I)
             line = re.sub(r"\[([^\[\]\n]+)\]\([^()\s]+\)", r"\1", line)
             line = re.sub(r"\*\*([^\n*]+?)\*\*", r"\1", line)
             line = re.sub(r"(?<![A-Za-z0-9])__([^\n_]+?)__(?![A-Za-z0-9])", r"\1", line)
@@ -1295,9 +1298,9 @@ def _is_standalone_email_or_page_line(line: str) -> bool:
         return True
     if "@" not in line or not EMAIL_RE.search(line):
         return False
-    without_label = re.sub(r"^\s*(?:mailto:|(?:e-?mail(?:\s+address)?|mail)\s*[:|\-–]?)\s*", "", line, flags=re.I)
-    remainder = EMAIL_RE.sub(" ", without_label)
-    remainder = re.sub(r"[\s,;:|·•()\[\]<>-]+", "", remainder)
+    remainder = EMAIL_RE.sub(" ", line)
+    remainder = re.sub(r"^\s*(?:e-?mail(?:\s+address)?|mail)\b\s*", "", remainder, flags=re.I)
+    remainder = re.sub(r"\bmailto:|[\s,;:|·•()\[\]<>-]+", "", remainder, flags=re.I)
     return remainder == ""
 
 
