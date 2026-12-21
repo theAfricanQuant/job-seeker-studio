@@ -30,8 +30,14 @@
       + (if e.at("subtitle", default: "") != "" { " — " + e.at("subtitle") } else { "" })
       + (if e.at("dates", default: "") != "" { " (" + e.at("dates") + ")" } else { "" })
     )
-    if line != "" { [#line] }
-    if e.at("location", default: "") != "" { [#e.at("location", default: "")] }
+    let loc = e.at("location", default: "")
+    if line != "" and loc != "" {
+      [#line · #loc]
+    } else if line != "" {
+      [#line]
+    } else if loc != "" {
+      [#loc]
+    }
     for l in e.at("lines", default: ()) { [#l] }
     for b in e.at("bullets", default: ()) { list.item(b) }
   }

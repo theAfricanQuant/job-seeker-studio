@@ -1774,13 +1774,86 @@ def section_index(lines: list[str], names: tuple[str, ...], after: int = 0) -> i
     return found[0] if found else None
 
 
+# Require dots on 2-letter corporate forms so US/CA postal codes (CA, CO, NV, LA, PA, AB, SA)
+# are never mistaken for legal entity suffixes.
+_LEGAL_SUFFIX_RE = re.compile(
+    r"^(?:"
+    r"S\.A\.(?:\s+de\s+C\.V\.)?|C\.A\.|S\.L\.|N\.V\.|B\.V\.|S\.E\.|A\.G\.|L\.P\.|Co\.|"
+    r"S\.?R\.?L\.?|S\.?p\.?A\.?|S\.?A\.?S\.?|S\.?A\.?R\.?L\.?|Ltda\.?|"
+    r"Inc\.?|Ltd\.?|LLC|LLP|GmbH|Corp\.?|PLC|Pvt\.?|Pty\.?|OHG"
+    r")(?:\s*\([^)]*\))?$",
+    re.I,
+)
+
+_DIVISION_UNIT_WORDS = {
+    "division", "department", "dept", "team", "group", "unit", "practice", "services",
+    "solutions", "systems", "platform", "engineering", "analytics", "consulting", "labs",
+    "studio", "ventures", "partners", "holdings", "technologies", "operations", "digital",
+    "commercial", "enterprise", "product", "research", "development", "marketing", "finance",
+    "legal", "retail", "global", "international",
+}
+
+_WORK_SITE_WORDS = {
+    "site", "plant", "refinery", "terminal", "complex", "facility", "campus", "station",
+    "offshore", "hq", "headquarters", "port", "yard", "depot", "base", "mill", "hub",
+}
+
+
+def _looks_like_dash_location(value: str) -> bool:
+    """True when the right side of an em/en-dash reads like a place or work site, not a division."""
+    cleaned = clean_cv_line(value)
+    if not cleaned or len(cleaned) > 65 or cleaned[0].islower() or _LEGAL_SUFFIX_RE.match(cleaned):
+        return False
+    without_parens = clean_cv_line(re.sub(r"\([^)]*\)", " ", cleaned))
+    raw_words = [w.strip(".,;:()") for w in without_parens.split() if w.strip(".,;:()")]
+    lower_words = {w.lower() for w in raw_words}
+    if not lower_words:
+        return False
+    if raw_words[-1].lower() in _DIVISION_UNIT_WORDS:
+        return False
+    if lower_words & _WORK_SITE_WORDS:
+        return True
+    stripped_mode = strip_work_mode(cleaned)
+    if not stripped_mode:
+        return True
+    if lower_words & _DIVISION_UNIT_WORDS:
+        return False
+    if "," in without_parens:
+        return True
+    if looks_like_place(stripped_mode) or _is_known_place_phrase(stripped_mode):
+        return True
+    return (
+        1 <= len(raw_words) <= 3
+        and not any(ch.isdigit() for ch in without_parens)
+        and all(w[:1].isupper() or w.lower() in _HEADER_CONNECTORS for w in raw_words)
+    )
+
+
+def _last_top_level_dash(value: str) -> re.Match | None:
+    """Return the rightmost ` — ` or ` – ` outside parentheses/brackets."""
+    last = None
+    for match in re.finditer(r"\s+[—–]\s+", value):
+        prefix = value[:match.start()]
+        if prefix.count("(") == prefix.count(")") and prefix.count("[") == prefix.count("]"):
+            last = match
+    return last
+
+
 def split_trailing_place(value: str) -> tuple[str, str]:
-    """Peel a trailing "City, Country" off an organisation or school name."""
+    """Peel a trailing place off an organisation or school name without breaking legal suffixes."""
     cleaned = re.sub(r"\b([A-Z][\w'’-]*(?:, [A-Z][\w'’-]*)?)\s+\1\b", r"\1", clean_cv_line(value))
+    last_dash = _last_top_level_dash(cleaned)
+    if last_dash is not None:
+        left = clean_cv_line(cleaned[:last_dash.start()])
+        right = clean_cv_line(cleaned[last_dash.end():])
+        if left and right and _looks_like_dash_location(right):
+            return left, right
     pieces = [piece.strip() for piece in cleaned.split(",") if piece.strip()]
     if len(pieces) < 2:
         return cleaned, ""
-    take = 2 if len(pieces) >= 3 and pieces[-1].lower().strip(".") in COUNTRY_WORDS else 1
+    if _LEGAL_SUFFIX_RE.match(pieces[-1]):
+        return cleaned, ""
+    take = 2 if len(pieces) >= 3 and pieces[-1].lower().strip(".") in COUNTRY_WORDS and not _LEGAL_SUFFIX_RE.match(pieces[-2]) else 1
     return clean_cv_line(", ".join(pieces[:-take])), clean_cv_line(", ".join(pieces[-take:]))
 
 
@@ -2183,13 +2256,37 @@ def _has_explicit_post_date_header(
     return True
 
 
+def _looks_like_long_dash_header(cleaned: str) -> bool:
+    """True when a >120-char dash-delimited line is concise header segments, not narrative prose."""
+    if _ends_sentence_punctuation(cleaned) or _ACHIEVEMENT_VERB_RE.match(cleaned):
+        return False
+    segments = [clean_cv_line(seg) for seg in re.split(r"\s+[—–]\s+", cleaned) if clean_cv_line(seg)]
+    if len(segments) < 2:
+        return False
+    for seg in segments:
+        if _ACHIEVEMENT_VERB_RE.match(seg):
+            return False
+        words = [w.strip(".,;:()") for w in seg.split() if w.strip(".,;:()")]
+        prose_lower = [
+            w for w in words[1:]
+            if _starts_lowercase_prose(w) and w.lower() not in _HEADER_CONNECTORS and w.lower() not in CV_ROLE_WORDS
+        ]
+        if len(prose_lower) >= 3:
+            return False
+    return True
+
+
 def _is_pre_date_header_line(chunk: list[str], index: int, date_pattern: re.Pattern, lower_bound: int = 0) -> bool:
     """True when `chunk[index]` is a role/employer header line rather than a bullet or wrapped achievement tail."""
     raw = chunk[index].strip()
     cleaned = clean_cv_line(raw)
-    if not cleaned or len(cleaned) > 120 or BULLET_RE.match(raw) or date_pattern.search(raw):
+    if not cleaned or BULLET_RE.match(raw) or date_pattern.search(raw):
         return False
     has_explicit_delim = _has_structured_header_delimiters(raw, date_pattern)
+    has_dash_header = bool(re.search(r"\s+[—–]\s+", cleaned)) and _looks_like_long_dash_header(cleaned)
+    max_len = 220 if (has_explicit_delim or has_dash_header) else 120
+    if len(cleaned) > max_len:
+        return False
     if not (
         cleaned[0].isupper() or _CAMEL_BRAND_START_RE.match(cleaned)
         or has_explicit_delim or _has_dashed_role_header_parts(cleaned)
@@ -2547,7 +2644,11 @@ def parse_education(lines: list[str]) -> list[dict]:
     records: list[dict] = []
     degree_pattern = re.compile(
         r"\b(?:MBA|M\.?S\.?c\.?|MA|M\.?Eng\.?|B\.?S\.?c\.?|B\.?Eng\.?|BA|Bachelor|Master|Máster|"
-        r"Grado|Licenciatura|Ingenier[íi]a|PhD|Ph\.D\.?|Doctorate|Doctorado|Dipl\.?-Ing\.?|Certificate|Diploma|HND|OND|PGD)\b",
+        r"Grado|Licenciatura|Ingenier[íi]a|Ingenier[oa]|"
+        r"(?:Electrical|Mechanical|Civil|Industrial|Computer|Software|Systems|Chemical|"
+        r"Electronic(?:s)?|Telecommunications?|Petroleum|Environmental|Biomedical|"
+        r"Aerospace|Nuclear|Structural|Mining|Mechatronics?|Agricultural|Materials?)\s+Engineer(?:ing)?|"
+        r"PhD|Ph\.D\.?|Doctorate|Doctorado|Dipl\.?-Ing\.?|Certificate|Diploma|HND|OND|PGD)\b",
         re.I,
     )
     junk_pattern = re.compile(r"\b(?:Thesis|Dissertation|Graduated|Grade|Grades|Result|Results|Modules|Distance|Award|Awards|Ref|Ref\.|Project|Projects)\b.*$", re.I)
@@ -2723,7 +2824,27 @@ def language_entry(clean: str) -> str:
         or not re.fullmatch(rf"{LETTER}(?:{LETTER}|[' -]){{1,24}}", name)
     ):
         return ""
-    rest = clean[len(tokens[0]):].strip(" -–—:·|,.;()[]")
+    rest = clean[len(tokens[0]):].strip(" -–—:·|,.;")
+    while len(rest) >= 2 and ((rest[0] == "(" and rest[-1] == ")") or (rest[0] == "[" and rest[-1] == "]")):
+        open_ch, close_ch = rest[0], rest[-1]
+        depth = 0
+        wraps_all = True
+        for pos, ch in enumerate(rest):
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0 and pos < len(rest) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all and depth == 0:
+            rest = rest[1:-1].strip(" -–—:·|,.;")
+        else:
+            break
+    while rest.startswith(("(", "[")) and rest.count(rest[0]) > rest.count(")" if rest[0] == "(" else "]"):
+        rest = rest[1:].strip(" -–—:·|,.;")
+    while rest.endswith((")", "]")) and rest.count(rest[-1]) > rest.count("(" if rest[-1] == ")" else "["):
+        rest = rest[:-1].strip(" -–—:·|,.;")
     level = ""
     words = rest.split()
     for position in range(len(words)):
