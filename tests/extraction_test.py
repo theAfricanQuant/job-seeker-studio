@@ -976,6 +976,216 @@ def check_docx_tabs_and_breaks(app, temp_dir: Path, failures: list[str]) -> None
         failures.append(f".docx second-Choice languages mismatch: {parsed['languages']!r}")
 
 
+def check_slice_b_summary_certs_social(app, temp_dir: Path, failures: list[str]) -> None:
+    """Slice B: synthetic regression tests for summary, certifications, social links, and ats-plain polish."""
+    synthetic_cv = """# Mateo Delgado
+Madrid, Spain | +34 600 123 456 | mateo.delgado@example.test | [LinkedIn](https://linkedin.com/in/mateo-delgado-example) | www.github.com/mateo-example
+
+PROFESSIONAL SUMMARY
+Reliability-focused engineer with eight years delivering distributed telemetry platforms
+and automated deployment pipelines for regulated infrastructure. Known for mentoring teams
+and turning complex incident reviews into measurable uptime improvements.
+
+WORK EXPERIENCE
+Senior Systems Engineer | Solaria Grid Technologies | 2021 – Present | Madrid, Spain
+- Designed multi-region observability pipelines reducing mean time to detection by 42%.
+- Led platform migration across three production clusters with zero unplanned downtime.
+
+Systems Engineer | Cantabria Cloud Systems | 2018 – 2021 | Bilbao, Spain
+- Built automated infrastructure validation suites covering 140 production services.
+
+EDUCATION
+BSc Computer Engineering | Technical University of Example | 2014 – 2018 | Madrid, Spain
+
+CERTIFICATIONS & COURSES
+Certified Cloud Architect | Example Cloud Institute | 2024
+Site Reliability Foundations — Example Academy (2023)
+Distributed Tracing Workshop, Telemetry Guild, 2022
+Incident Command Essentials (2021)
+Kubernetes Operations Lab | 2020
+
+LANGUAGES
+Spanish — Native
+English — C1 (Advanced)
+
+SKILLS
+Python, Terraform, Observability, Distributed Systems
+"""
+    fields = app.rules_fields(synthetic_cv)
+    expected_summary_start = "Reliability-focused engineer with eight years"
+    if expected_summary_start not in fields.get("summary", ""):
+        failures.append(f"slice-b summary missing or truncated: {fields.get('summary')!r}")
+    if "measurable uptime improvements." not in fields.get("summary", ""):
+        failures.append(f"slice-b summary lost multi-line continuation: {fields.get('summary')!r}")
+    if fields.get("headline") != "Senior Systems Engineer":
+        failures.append(f"slice-b headline clobbered: got {fields.get('headline')!r}")
+    if len(fields.get("experiences", [])) != 2:
+        failures.append(f"slice-b experiences leaked or dropped: {len(fields.get('experiences', []))}")
+    if len(fields.get("education", [])) != 1:
+        failures.append(f"slice-b education leaked or dropped: {len(fields.get('education', []))}")
+
+    certs = fields.get("certifications", [])
+    if len(certs) != 5:
+        failures.append(f"slice-b expected 5 certifications, got {len(certs)}: {certs!r}")
+    else:
+        expected_certs = [
+            ("Certified Cloud Architect", "Example Cloud Institute", "2024"),
+            ("Site Reliability Foundations", "Example Academy", "2023"),
+            ("Distributed Tracing Workshop", "Telemetry Guild", "2022"),
+            ("Incident Command Essentials", "", "2021"),
+            ("Kubernetes Operations Lab", "", "2020"),
+        ]
+        for idx, (exp_title, exp_issuer, exp_date) in enumerate(expected_certs):
+            got = (certs[idx]["title"], certs[idx]["subtitle"], certs[idx]["dates"])
+            if got != (exp_title, exp_issuer, exp_date):
+                failures.append(f"slice-b cert {idx + 1} mismatch: got {got!r}, expected {(exp_title, exp_issuer, exp_date)!r}")
+
+    social = fields.get("social", [])
+    if "https://linkedin.com/in/mateo-delgado-example" not in social:
+        failures.append(f"slice-b missing Markdown LinkedIn URL in social: {social!r}")
+    if "https://www.github.com/mateo-example" not in social:
+        failures.append(f"slice-b missing GitHub URL in social: {social!r}")
+    if any("@" in link for link in social):
+        failures.append(f"slice-b email leaked into social: {social!r}")
+
+    # Alternate summary heading names and bare LinkedIn link variants.
+    for heading in ("SUMMARY", "PROFILE", "EXECUTIVE SUMMARY", "ABOUT"):
+        alt_cv = f"Clara Benitez\nlinkedin.com/in/clara-benitez-example\n\n{heading}\nOperations specialist focused on supply-chain resilience.\n\nSKILLS\nPython, SQL\n"
+        alt = app.rules_fields(alt_cv)
+        if "Operations specialist focused on supply-chain resilience." not in alt.get("summary", ""):
+            failures.append(f"slice-b heading {heading!r} failed to capture summary: {alt.get('summary')!r}")
+        if alt.get("social") != ["https://linkedin.com/in/clara-benitez-example"]:
+            failures.append(f"slice-b bare LinkedIn extraction failed for {heading!r}: {alt.get('social')!r}")
+
+    # Profile persistence round-trip (structured + form text).
+    token = "slice-b-roundtrip"
+    saved = app.write_profile({**fields, "uploaded_file": "synthetic-mateo.md"}, token)
+    reloaded = app.read_profile(token)
+    if reloaded.get("summary") != saved.get("summary"):
+        failures.append("slice-b summary did not survive write_profile/read_profile round-trip")
+    if reloaded.get("social") != saved.get("social"):
+        failures.append("slice-b social did not survive write_profile/read_profile round-trip")
+    if reloaded.get("certifications") != saved.get("certifications"):
+        failures.append("slice-b certifications did not survive write_profile/read_profile round-trip")
+
+    edited = app.write_profile(
+        {
+            "name": saved["name"],
+            "headline": saved["headline"],
+            "email": saved["email"],
+            "phone": saved["phone"],
+            "location": saved["location"],
+            "summary": "Updated concise reliability summary.",
+            "social": "https://linkedin.com/in/mateo-delgado-example, https://mateo.example.test",
+            "certifications_text": "Security Audit Certificate | Example Board | 2025 |\n\nCloud FinOps Course | Example School | 2024 |",
+            "experience_text": app._format_records_for_form(saved["experiences"]),
+            "education_text": app._format_records_for_form(saved["education"]),
+            "skills": "Python, Terraform",
+            "languages": "Spanish — Native, English — C1",
+        },
+        token,
+    )
+    if edited.get("summary") != "Updated concise reliability summary.":
+        failures.append(f"slice-b edited summary mismatch: {edited.get('summary')!r}")
+    if len(edited.get("social", [])) != 2:
+        failures.append(f"slice-b edited social mismatch: {edited.get('social')!r}")
+    if len(edited.get("certifications", [])) != 2 or edited["certifications"][0]["title"] != "Security Audit Certificate":
+        failures.append(f"slice-b edited certifications_text mismatch: {edited.get('certifications')!r}")
+
+    # Verify cv_content_typst output with and without Slice B fields.
+    typst_full, _ = app.cv_content_typst(saved)
+    if "Verified skills" in typst_full:
+        failures.append("slice-b cv_content_typst still contains 'Verified skills'")
+    if "Reliability-focused engineer with eight years" not in typst_full:
+        failures.append("slice-b cv_content_typst did not render parsed summary in Profile")
+    if "Certifications & Courses" not in typst_full or "Certified Cloud Architect" not in typst_full:
+        failures.append("slice-b cv_content_typst did not render Certifications & Courses")
+    if '("https://linkedin.com/in/mateo-delgado-example", "linkedin.com/in/mateo-delgado-example")' not in typst_full:
+        failures.append(f"slice-b cv_content_typst missing expected social tuple: {typst_full[:600]!r}")
+
+    typst_minimal, _ = app.cv_content_typst({"name": "Clara Example", "headline": "Data Analyst", "skills": ["SQL"]})
+    if "social: ()" not in typst_minimal:
+        failures.append("slice-b cv_content_typst should emit social: () when no links exist")
+    if "Certifications & Courses" in typst_minimal:
+        failures.append("slice-b cv_content_typst should omit Certifications & Courses when empty")
+    if "prose: [Data Analyst]" not in typst_minimal:
+        failures.append("slice-b cv_content_typst should fall back to headline when summary is empty")
+
+    # Verify DOCX export contains summary, certifications, and social link.
+    docx_out = temp_dir / "slice_b_test.docx"
+    app.cv_docx(saved, None, docx_out)
+    import zipfile
+    with zipfile.ZipFile(docx_out) as archive:
+        doc_xml = archive.read("word/document.xml").decode("utf-8")
+    for expected_token in ("Reliability-focused engineer", "Certifications &amp; Courses", "Certified Cloud Architect", "linkedin.com/in/mateo-delgado-example"):
+        if expected_token not in doc_xml:
+            failures.append(f"slice-b DOCX missing {expected_token!r}")
+
+    # Verify ALL 13 Typst templates compile cleanly with summary, certifications, and social links.
+    if shutil.which("typst"):
+        studio_dir, _ = app.prepare_cv_studio(temp_dir / "slice_b_studio", saved)
+        for template_id in sorted(app.CV_TEMPLATES):
+            pdf_path, error = app.compile_cv_studio(studio_dir, template_id)
+            if not pdf_path or not pdf_path.exists():
+                failures.append(f"slice-b template {template_id!r} failed to compile with summary/certs/social: {error}")
+                continue
+            if template_id == "ats-plain":
+                import subprocess
+                pdf_text = subprocess.run(["pdftotext", str(pdf_path), "-"], check=True, capture_output=True, text=True).stdout
+                if "Verified skills" in pdf_text:
+                    failures.append("slice-b ats-plain PDF still contains 'Verified skills'")
+                for needle in ("Reliability-focused engineer", "CERTIFICATIONS & COURSES", "Certified Cloud Architect", "linkedin.com/in/mateo-delgado-example"):
+                    if needle not in pdf_text:
+                        failures.append(f"slice-b ats-plain PDF missing {needle!r}")
+
+        # Verify ats-plain also compiles cleanly with empty summary/certs/social.
+        empty_studio_dir, _ = app.prepare_cv_studio(temp_dir / "slice_b_studio_empty", {"name": "Clara Example", "headline": "Data Analyst", "skills": ["SQL"], "experiences": saved["experiences"][:1]})
+        empty_pdf, empty_error = app.compile_cv_studio(empty_studio_dir, "ats-plain")
+        if not empty_pdf or not empty_pdf.exists():
+            failures.append(f"slice-b ats-plain failed to compile without summary/certs/social: {empty_error}")
+
+    # Round 2: allow '@' in URL paths (Mastodon/Medium/YouTube) while rejecting emails/mailto/userinfo.
+    at_path_url = "https://mastodon.social/@alex_example"
+    gh_repo_url = "https://github.com/alex-example/grid-tools"
+    mixed_social_cv = (
+        f"Alex Example\n"
+        f"{at_path_url} | alex@example.test | mailto:alex@example.test | "
+        f"https://user:pass@example.test/x | {gh_repo_url}\n\n"
+        f"SKILLS\nPython\n"
+    )
+    mixed_social = app.extract_social_links(mixed_social_cv)
+    if mixed_social != [at_path_url, gh_repo_url]:
+        failures.append(f"slice-b round2 social extraction mismatch: got {mixed_social!r}, expected {[at_path_url, gh_repo_url]!r}")
+
+    at_token = "slice-b-at-path"
+    at_saved = app.write_profile(
+        {
+            "name": "Alex Example",
+            "headline": "Systems Engineer",
+            "social": f"{at_path_url}, alex@example.test, mailto:alex@example.test, https://user:pass@example.test/x",
+            "skills": ["Python"],
+        },
+        at_token,
+    )
+    at_reloaded = app.read_profile(at_token)
+    if at_reloaded.get("social") != [at_path_url]:
+        failures.append(f"slice-b round2 @-path URL did not survive save/reload: {at_reloaded.get('social')!r}")
+    at_typst, _ = app.cv_content_typst(at_saved)
+    if f'("{at_path_url}", "mastodon.social/@alex_example")' not in at_typst:
+        failures.append(f"slice-b round2 Typst missing expected @-path social tuple: {at_typst[:500]!r}")
+    if shutil.which("typst"):
+        at_studio_dir, _ = app.prepare_cv_studio(temp_dir / "slice_b_studio_at_path", at_saved)
+        for template_id in sorted(app.CV_TEMPLATES):
+            pdf_path, error = app.compile_cv_studio(at_studio_dir, template_id)
+            if not pdf_path or not pdf_path.exists():
+                failures.append(f"slice-b round2 template {template_id!r} failed with @-path URL: {error}")
+            elif template_id == "ats-plain":
+                import subprocess
+                at_pdf_text = subprocess.run(["pdftotext", str(pdf_path), "-"], check=True, capture_output=True, text=True).stdout
+                if "mastodon.social/@alex_example" not in at_pdf_text:
+                    failures.append(f"slice-b round2 ats-plain PDF missing @-path URL: {at_pdf_text[:400]!r}")
+
+
 def check_ai_network_guard(app, temp_dir: Path, failures: list[str]) -> None:
     import builtins
     import ai_reader
@@ -1422,6 +1632,7 @@ def main() -> None:
         check_hard_text_fixtures(app, failures)
         check_docx_tabs_and_breaks(app, temp_dir, failures)
         check_slice2_parser_and_ats_plain(app, temp_dir, failures)
+        check_slice_b_summary_certs_social(app, temp_dir, failures)
         check_ai_network_guard(app, temp_dir, failures)
 
     if failures:
