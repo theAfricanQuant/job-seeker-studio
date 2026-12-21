@@ -1144,6 +1144,47 @@ Python, Terraform, Observability, Distributed Systems
         if not empty_pdf or not empty_pdf.exists():
             failures.append(f"slice-b ats-plain failed to compile without summary/certs/social: {empty_error}")
 
+    # Round 2: allow '@' in URL paths (Mastodon/Medium/YouTube) while rejecting emails/mailto/userinfo.
+    at_path_url = "https://mastodon.social/@alex_example"
+    gh_repo_url = "https://github.com/alex-example/grid-tools"
+    mixed_social_cv = (
+        f"Alex Example\n"
+        f"{at_path_url} | alex@example.test | mailto:alex@example.test | "
+        f"https://user:pass@example.test/x | {gh_repo_url}\n\n"
+        f"SKILLS\nPython\n"
+    )
+    mixed_social = app.extract_social_links(mixed_social_cv)
+    if mixed_social != [at_path_url, gh_repo_url]:
+        failures.append(f"slice-b round2 social extraction mismatch: got {mixed_social!r}, expected {[at_path_url, gh_repo_url]!r}")
+
+    at_token = "slice-b-at-path"
+    at_saved = app.write_profile(
+        {
+            "name": "Alex Example",
+            "headline": "Systems Engineer",
+            "social": f"{at_path_url}, alex@example.test, mailto:alex@example.test, https://user:pass@example.test/x",
+            "skills": ["Python"],
+        },
+        at_token,
+    )
+    at_reloaded = app.read_profile(at_token)
+    if at_reloaded.get("social") != [at_path_url]:
+        failures.append(f"slice-b round2 @-path URL did not survive save/reload: {at_reloaded.get('social')!r}")
+    at_typst, _ = app.cv_content_typst(at_saved)
+    if f'("{at_path_url}", "mastodon.social/@alex_example")' not in at_typst:
+        failures.append(f"slice-b round2 Typst missing expected @-path social tuple: {at_typst[:500]!r}")
+    if shutil.which("typst"):
+        at_studio_dir, _ = app.prepare_cv_studio(temp_dir / "slice_b_studio_at_path", at_saved)
+        for template_id in sorted(app.CV_TEMPLATES):
+            pdf_path, error = app.compile_cv_studio(at_studio_dir, template_id)
+            if not pdf_path or not pdf_path.exists():
+                failures.append(f"slice-b round2 template {template_id!r} failed with @-path URL: {error}")
+            elif template_id == "ats-plain":
+                import subprocess
+                at_pdf_text = subprocess.run(["pdftotext", str(pdf_path), "-"], check=True, capture_output=True, text=True).stdout
+                if "mastodon.social/@alex_example" not in at_pdf_text:
+                    failures.append(f"slice-b round2 ats-plain PDF missing @-path URL: {at_pdf_text[:400]!r}")
+
 
 def check_ai_network_guard(app, temp_dir: Path, failures: list[str]) -> None:
     import builtins

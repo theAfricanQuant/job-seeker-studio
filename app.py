@@ -517,10 +517,10 @@ def normalize_social(value: object) -> list[str]:
     for item in raw_items:
         candidate = item.get("url", "") if isinstance(item, dict) else item
         text = str(candidate or "").strip().strip(".,;:)]}>\"'")
-        if not text or "@" in text or " " in text or "\t" in text:
+        if not text or " " in text or "\t" in text:
             continue
         lower = text.lower()
-        if lower.startswith(("mailto:", "tel:", "javascript:", "data:", "file:")):
+        if lower.startswith(("mailto:", "tel:", "javascript:", "data:", "file:")) or EMAIL_RE.fullmatch(text):
             continue
         if lower.startswith(("http://", "https://")):
             url = text
@@ -531,8 +531,15 @@ def normalize_social(value: object) -> list[str]:
             url = "https://" + text
         else:
             continue
-        host_match = re.match(r"^https?://([^/?#]+)", url, flags=re.I)
-        if not host_match or "." not in host_match.group(1):
+        parsed = urlparse(url)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.netloc
+            or "@" in parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+            or "." not in (parsed.hostname or "")
+        ):
             continue
         url = url[:240]
         key = _social_display(url).lower()
@@ -3105,17 +3112,28 @@ def extract_social_links(raw_text: str) -> list[str]:
 
     candidates: list[str] = []
     for line in header_lines:
-        for match in _SOCIAL_MD_LINK_RE.finditer(line):
+        remaining = line
+        for match in _SOCIAL_MD_LINK_RE.finditer(remaining):
             candidates.append(match.group(1))
+        remaining = _SOCIAL_MD_LINK_RE.sub(" ", remaining)
         for pattern in (_SOCIAL_URL_RE, _SOCIAL_WWW_RE, _SOCIAL_LINKEDIN_RE, _SOCIAL_GITHUB_RE):
-            for match in pattern.finditer(line):
+            for match in pattern.finditer(remaining):
                 candidates.append(match.group(0))
+            remaining = pattern.sub(" ", remaining)
     # Also catch LinkedIn profile URLs that live in footers or right-hand columns later in reading order.
-    for match in _SOCIAL_MD_LINK_RE.finditer(text):
+    body_remaining = text
+    for match in _SOCIAL_MD_LINK_RE.finditer(body_remaining):
         target = match.group(1)
         if re.search(r"linkedin\.com/(?:in|pub)/", target, flags=re.I):
             candidates.append(target)
-    for match in _SOCIAL_LINKEDIN_RE.finditer(text):
+    body_remaining = _SOCIAL_MD_LINK_RE.sub(" ", body_remaining)
+    for pattern in (_SOCIAL_URL_RE, _SOCIAL_WWW_RE):
+        for match in pattern.finditer(body_remaining):
+            target = match.group(0)
+            if re.search(r"linkedin\.com/(?:in|pub)/", target, flags=re.I):
+                candidates.append(target)
+        body_remaining = pattern.sub(" ", body_remaining)
+    for match in _SOCIAL_LINKEDIN_RE.finditer(body_remaining):
         candidates.append(match.group(0))
     return normalize_social(candidates)
 
