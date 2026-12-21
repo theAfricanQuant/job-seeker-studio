@@ -1123,7 +1123,7 @@ def check_slice2_parser_and_ats_plain(app, temp_dir: Path, failures: list[str]) 
         if r2["subtitle"] != "Apex Energy, S.A. (APEX)" or r2["location"] != "North Terminal":
             failures.append(f"slice2 role 3 legal-suffix split mismatch: {r2!r}")
 
-    # 2. Direct split_trailing_place legal-suffix and em-dash cases.
+    # 2. Direct split_trailing_place legal-suffix, postal-code, and em-dash cases.
     place_cases = [
         ("Solstice Grid — Valverde, Norte", ("Solstice Grid", "Valverde, Norte")),
         ("Apex Energy, S.A. (APEX) — North Terminal", ("Apex Energy, S.A. (APEX)", "North Terminal")),
@@ -1131,11 +1131,37 @@ def check_slice2_parser_and_ats_plain(app, temp_dir: Path, failures: list[str]) 
         ("Acme Systems, LLC", ("Acme Systems, LLC", "")),
         ("Solstice Grid, S.A., Madrid", ("Solstice Grid, S.A.", "Madrid")),
         ("Nordic Tech, GmbH, Berlin, Germany", ("Nordic Tech, GmbH", "Berlin, Germany")),
+        ("Acme Labs, CA", ("Acme Labs", "CA")),
+        ("Acme Labs, CO", ("Acme Labs", "CO")),
+        ("Acme Labs, NV", ("Acme Labs", "NV")),
+        ("Acme Labs, C.A.", ("Acme Labs, C.A.", "")),
+        ("Acme — Cloud Division", ("Acme — Cloud Division", "")),
     ]
     for raw, expected in place_cases:
         got = app.split_trailing_place(raw)
         if got != expected:
             failures.append(f"slice2 split_trailing_place({raw!r}): got {got!r}, expected {expected!r}")
+
+    div_title, div_org, div_loc = app.split_role_header("Engineer | Acme — Cloud Division", app.DATE_PATTERN)
+    if (div_title, div_org, div_loc) != ("Engineer", "Acme — Cloud Division", ""):
+        failures.append(f"slice2 division em-dash split mismatch: got {(div_title, div_org, div_loc)!r}")
+
+    long_dash_prose = (
+        "Expanded reliable power distribution across regional facilities — coordinated field engineers "
+        "and maintained strict regulatory compliance metrics for industrial substations across multiple customer zones"
+    )
+    if len(long_dash_prose) <= 120:
+        failures.append("slice2 test setup error: long_dash_prose must exceed 120 chars")
+    if app._is_pre_date_header_line([long_dash_prose, "Jan 2020 – Dec 2021"], 0, app.DATE_PATTERN):
+        failures.append(f"slice2 long em-dash narrative prose accepted as pre-date header: {long_dash_prose!r}")
+    long_dash_header = (
+        "Principal Electrical Reliability Engineer — Solstice Grid, S.A. / "
+        "Meridian Telemetry Systems — Valverde Industrial Complex, Norte"
+    )
+    if len(long_dash_header) <= 120:
+        failures.append("slice2 test setup error: long_dash_header must exceed 120 chars")
+    if not app._is_pre_date_header_line([long_dash_header, "Jan 2020 – Dec 2021"], 0, app.DATE_PATTERN):
+        failures.append(f"slice2 long structured em-dash header rejected: {long_dash_header!r}")
 
     # 3. Engineer degree titles with bare year on the next line.
     edu = profile["education"]

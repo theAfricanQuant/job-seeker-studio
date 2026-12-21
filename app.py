@@ -1774,12 +1774,55 @@ def section_index(lines: list[str], names: tuple[str, ...], after: int = 0) -> i
     return found[0] if found else None
 
 
+# Require dots on 2-letter corporate forms so US/CA postal codes (CA, CO, NV, LA, PA, AB, SA)
+# are never mistaken for legal entity suffixes.
 _LEGAL_SUFFIX_RE = re.compile(
-    r"^(?:S\.?A\.?(?:\s+de\s+C\.?V\.?)?|S\.?L\.?|S\.?R\.?L\.?|S\.?p\.?A\.?|S\.?A\.?S\.?|"
-    r"Inc\.?|Ltd\.?|LLC|LLP|LP|GmbH|AG|Corp\.?|PLC|B\.?V\.?|N\.?V\.?|Co\.?|C\.?A\.?|"
-    r"Pvt\.?|Pty\.?|SE|KG|OHG)(?:\s*\([^)]*\))?\.?$",
+    r"^(?:"
+    r"S\.A\.(?:\s+de\s+C\.V\.)?|C\.A\.|S\.L\.|N\.V\.|B\.V\.|S\.E\.|A\.G\.|L\.P\.|Co\.|"
+    r"S\.?R\.?L\.?|S\.?p\.?A\.?|S\.?A\.?S\.?|S\.?A\.?R\.?L\.?|Ltda\.?|"
+    r"Inc\.?|Ltd\.?|LLC|LLP|GmbH|Corp\.?|PLC|Pvt\.?|Pty\.?|OHG"
+    r")(?:\s*\([^)]*\))?$",
     re.I,
 )
+
+_DIVISION_UNIT_WORDS = {
+    "division", "department", "dept", "team", "group", "unit", "practice", "services",
+    "solutions", "systems", "platform", "engineering", "analytics", "consulting", "labs",
+    "studio", "ventures", "partners", "holdings", "technologies", "operations", "digital",
+    "commercial", "enterprise", "product", "research", "development", "marketing", "finance",
+    "legal", "retail", "global", "international",
+}
+
+_WORK_SITE_WORDS = {
+    "site", "plant", "refinery", "terminal", "complex", "facility", "campus", "station",
+    "offshore", "hq", "headquarters", "port", "yard", "depot", "base", "mill", "hub",
+}
+
+
+def _looks_like_dash_location(value: str) -> bool:
+    """True when the right side of an em/en-dash reads like a place or work site, not a division."""
+    cleaned = clean_cv_line(value)
+    if not cleaned or len(cleaned) > 65 or cleaned[0].islower() or _LEGAL_SUFFIX_RE.match(cleaned):
+        return False
+    without_parens = clean_cv_line(re.sub(r"\([^)]*\)", " ", cleaned))
+    raw_words = [w.strip(".,;:()") for w in without_parens.split() if w.strip(".,;:()")]
+    lower_words = {w.lower() for w in raw_words}
+    if not lower_words or (lower_words & _DIVISION_UNIT_WORDS):
+        return False
+    if "," in without_parens:
+        return True
+    if lower_words & _WORK_SITE_WORDS:
+        return True
+    stripped_mode = strip_work_mode(cleaned)
+    if not stripped_mode:
+        return True
+    if looks_like_place(stripped_mode) or _is_known_place_phrase(stripped_mode):
+        return True
+    return (
+        1 <= len(raw_words) <= 3
+        and not any(ch.isdigit() for ch in without_parens)
+        and all(w[:1].isupper() or w.lower() in _HEADER_CONNECTORS for w in raw_words)
+    )
 
 
 def _last_top_level_dash(value: str) -> re.Match | None:
@@ -1799,7 +1842,7 @@ def split_trailing_place(value: str) -> tuple[str, str]:
     if last_dash is not None:
         left = clean_cv_line(cleaned[:last_dash.start()])
         right = clean_cv_line(cleaned[last_dash.end():])
-        if left and right and not right[0].islower() and not _LEGAL_SUFFIX_RE.match(right):
+        if left and right and _looks_like_dash_location(right):
             return left, right
     pieces = [piece.strip() for piece in cleaned.split(",") if piece.strip()]
     if len(pieces) < 2:
@@ -2209,6 +2252,26 @@ def _has_explicit_post_date_header(
     return True
 
 
+def _looks_like_long_dash_header(cleaned: str) -> bool:
+    """True when a >120-char dash-delimited line is concise header segments, not narrative prose."""
+    if _ends_sentence_punctuation(cleaned) or _ACHIEVEMENT_VERB_RE.match(cleaned):
+        return False
+    segments = [clean_cv_line(seg) for seg in re.split(r"\s+[—–]\s+", cleaned) if clean_cv_line(seg)]
+    if len(segments) < 2:
+        return False
+    for seg in segments:
+        if _ACHIEVEMENT_VERB_RE.match(seg):
+            return False
+        words = [w.strip(".,;:()") for w in seg.split() if w.strip(".,;:()")]
+        prose_lower = [
+            w for w in words[1:]
+            if _starts_lowercase_prose(w) and w.lower() not in _HEADER_CONNECTORS and w.lower() not in CV_ROLE_WORDS
+        ]
+        if len(prose_lower) >= 3:
+            return False
+    return True
+
+
 def _is_pre_date_header_line(chunk: list[str], index: int, date_pattern: re.Pattern, lower_bound: int = 0) -> bool:
     """True when `chunk[index]` is a role/employer header line rather than a bullet or wrapped achievement tail."""
     raw = chunk[index].strip()
@@ -2216,7 +2279,7 @@ def _is_pre_date_header_line(chunk: list[str], index: int, date_pattern: re.Patt
     if not cleaned or BULLET_RE.match(raw) or date_pattern.search(raw):
         return False
     has_explicit_delim = _has_structured_header_delimiters(raw, date_pattern)
-    has_dash_header = bool(re.search(r"\s+[—–]\s+", cleaned)) and not _ends_sentence_punctuation(cleaned)
+    has_dash_header = bool(re.search(r"\s+[—–]\s+", cleaned)) and _looks_like_long_dash_header(cleaned)
     max_len = 220 if (has_explicit_delim or has_dash_header) else 120
     if len(cleaned) > max_len:
         return False
