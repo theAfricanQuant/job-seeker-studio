@@ -1136,6 +1136,10 @@ def check_slice2_parser_and_ats_plain(app, temp_dir: Path, failures: list[str]) 
         ("Acme Labs, NV", ("Acme Labs", "NV")),
         ("Acme Labs, C.A.", ("Acme Labs, C.A.", "")),
         ("Acme — Cloud Division", ("Acme — Cloud Division", "")),
+        ("Acme — Research Campus", ("Acme", "Research Campus")),
+        ("Acme — Engineering Site", ("Acme", "Engineering Site")),
+        ("Acme — Operations Plant", ("Acme", "Operations Plant")),
+        ("Acme — Site Operations Team", ("Acme — Site Operations Team", "")),
     ]
     for raw, expected in place_cases:
         got = app.split_trailing_place(raw)

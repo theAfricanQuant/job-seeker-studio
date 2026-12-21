@@ -1807,14 +1807,18 @@ def _looks_like_dash_location(value: str) -> bool:
     without_parens = clean_cv_line(re.sub(r"\([^)]*\)", " ", cleaned))
     raw_words = [w.strip(".,;:()") for w in without_parens.split() if w.strip(".,;:()")]
     lower_words = {w.lower() for w in raw_words}
-    if not lower_words or (lower_words & _DIVISION_UNIT_WORDS):
+    if not lower_words:
         return False
-    if "," in without_parens:
-        return True
+    if raw_words[-1].lower() in _DIVISION_UNIT_WORDS:
+        return False
     if lower_words & _WORK_SITE_WORDS:
         return True
     stripped_mode = strip_work_mode(cleaned)
     if not stripped_mode:
+        return True
+    if lower_words & _DIVISION_UNIT_WORDS:
+        return False
+    if "," in without_parens:
         return True
     if looks_like_place(stripped_mode) or _is_known_place_phrase(stripped_mode):
         return True
