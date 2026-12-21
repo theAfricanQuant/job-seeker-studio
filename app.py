@@ -186,9 +186,12 @@ def empty_profile() -> dict:
         "phone": "",
         "location": "",
         "headline": "",
+        "summary": "",
+        "social": [],
         "skills": [],
         "experiences": [],
         "education": [],
+        "certifications": [],
         "projects": [],
         "languages": [],
         "source_excerpt": "",
@@ -478,9 +481,12 @@ def write_profile(profile: dict, workspace_token: str) -> dict:
         "phone": str(profile.get("phone", "")).strip()[:80],
         "location": str(profile.get("location", "")).strip()[:100],
         "headline": str(profile.get("headline", "")).strip()[:220],
+        "summary": str(profile.get("summary", "")).strip()[:1500],
+        "social": normalize_social(profile.get("social", profile.get("social_text", []))),
         "skills": normalize_skills(profile.get("skills", [])),
         "experiences": _resolve_profile_records(profile, "experiences", "experience_text", 8, stored.get("experiences")),
         "education": _resolve_profile_records(profile, "education", "education_text", 6, stored.get("education")),
+        "certifications": _resolve_profile_records(profile, "certifications", "certifications_text", 16, stored.get("certifications")),
         "projects": _resolve_profile_records(profile, "projects", "project_text", 6, stored.get("projects")),
         "languages": normalize_skills(profile.get("languages", [])),
         "source_excerpt": str(profile.get("source_excerpt", "")).strip()[:12000],
@@ -491,6 +497,49 @@ def write_profile(profile: dict, workspace_token: str) -> dict:
     ensure_workspace(workspace_token)
     workspace_profile_file(workspace_token).write_text(json.dumps(clean, indent=2), encoding="utf-8")
     return clean
+
+
+def _social_display(url: str) -> str:
+    display = re.sub(r"^https?://", "", str(url or "").strip(), flags=re.I)
+    display = re.sub(r"^www\.", "", display, flags=re.I)
+    return display.rstrip("/")
+
+
+def normalize_social(value: object) -> list[str]:
+    if isinstance(value, str):
+        raw_items: list[object] = [part for part in re.split(r"[\n,;]+", value) if part.strip()]
+    elif isinstance(value, list):
+        raw_items = value
+    else:
+        raw_items = []
+    found: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        candidate = item.get("url", "") if isinstance(item, dict) else item
+        text = str(candidate or "").strip().strip(".,;:)]}>\"'")
+        if not text or "@" in text or " " in text or "\t" in text:
+            continue
+        lower = text.lower()
+        if lower.startswith(("mailto:", "tel:", "javascript:", "data:", "file:")):
+            continue
+        if lower.startswith(("http://", "https://")):
+            url = text
+        elif lower.startswith("www.") or re.match(
+            r"^(?:[a-z]{2,3}\.)?linkedin\.com/|github\.com/|gitlab\.com/|bitbucket\.org/|orcid\.org/|scholar\.google\.",
+            lower,
+        ):
+            url = "https://" + text
+        else:
+            continue
+        host_match = re.match(r"^https?://([^/?#]+)", url, flags=re.I)
+        if not host_match or "." not in host_match.group(1):
+            continue
+        url = url[:240]
+        key = _social_display(url).lower()
+        if key and key not in seen:
+            seen.add(key)
+            found.append(url)
+    return found[:6]
 
 
 def normalize_skills(value: object) -> list[str]:
@@ -1667,12 +1716,26 @@ SKILL_HEADINGS = (
     "computer/internet proficiency", "computer proficiency", "key qualifications",
     "proficiencies", "technical proficiencies",
 )
+SUMMARY_HEADINGS = (
+    "professional summary", "executive summary", "summary",
+    "profile", "professional profile", "about", "about me",
+    "objective", "career objective",
+)
+CERTIFICATION_HEADINGS = (
+    "certifications", "certifications & courses", "certifications and courses",
+    "licenses & certifications", "licenses and certifications",
+    "licences & certifications", "licences and certifications",
+    "certifications & training", "certifications and training",
+    "certificates", "courses", "training", "professional certifications",
+    "courses & certifications", "courses and certifications",
+    "professional development",
+)
 OTHER_SECTION_HEADINGS = (
     *CONTACT_HEADINGS,
-    "profile", "summary", "professional summary", "professional profile", "objective",
-    "career objective", "about", "about me", "projects", "publications",
-    "certifications", "certificates", "certifications & training", "certifications and training",
-    "awards", "training", "courses", "volunteering", "interests", "hobbies",
+    *SUMMARY_HEADINGS,
+    *CERTIFICATION_HEADINGS,
+    "projects", "publications",
+    "awards", "volunteering", "interests", "hobbies",
     "references", "referees", "affiliations", "additional information", "additional training",
     "additional training, experience and affiliations", "other relevant", "other relevant information",
 )
@@ -2992,13 +3055,226 @@ def extract_phone(text: str) -> str:
     return ""
 
 
+_CERT_DATE_RE = re.compile(
+    rf"(?:{DATE_RANGE}|{_DATE_ENDPOINT})",
+    re.I,
+)
+_SOCIAL_MD_LINK_RE = re.compile(r"\[[^\[\]\n]*\]\(<?([^()\s<>]+)>?\)")
+_SOCIAL_URL_RE = re.compile(r"https?://[^\s<>\"')\]|,;]+", re.I)
+_SOCIAL_WWW_RE = re.compile(r"\bwww\.[^\s<>\"')\]|,;]+", re.I)
+_SOCIAL_LINKEDIN_RE = re.compile(r"\b(?:[a-z]{2,3}\.)?linkedin\.com/(?:in|pub)/[A-Za-z0-9._%/-]+", re.I)
+_SOCIAL_GITHUB_RE = re.compile(r"\bgithub\.com/[A-Za-z0-9._-]+", re.I)
+
+
+def extract_social_links(raw_text: str) -> list[str]:
+    """Extract LinkedIn, GitHub, and portfolio/website URLs from raw CV text before Markdown stripping."""
+    text = normalize_text(raw_text or "")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return []
+    contact_keys = {heading_key(h) for h in CONTACT_HEADINGS}
+    break_keys = {heading_key(h) for h in SECTION_BREAKS} - contact_keys
+    header_lines: list[str] = []
+    seen_indices: set[int] = set()
+
+    for index, line in enumerate(lines[:30]):
+        plain = clean_cv_line(re.sub(r"^#{1,6}\s+", "", line))
+        key = heading_key(plain)
+        if key in break_keys:
+            break
+        if index not in seen_indices:
+            header_lines.append(line)
+            seen_indices.add(index)
+
+    index = 0
+    while index < len(lines):
+        plain = clean_cv_line(re.sub(r"^#{1,6}\s+", "", lines[index]))
+        if heading_key(plain) in contact_keys:
+            cursor = index + 1
+            while cursor < min(len(lines), index + 16):
+                c_plain = clean_cv_line(re.sub(r"^#{1,6}\s+", "", lines[cursor]))
+                if heading_key(c_plain) in break_keys:
+                    break
+                if cursor not in seen_indices:
+                    header_lines.append(lines[cursor])
+                    seen_indices.add(cursor)
+                cursor += 1
+            index = cursor
+        else:
+            index += 1
+
+    candidates: list[str] = []
+    for line in header_lines:
+        for match in _SOCIAL_MD_LINK_RE.finditer(line):
+            candidates.append(match.group(1))
+        for pattern in (_SOCIAL_URL_RE, _SOCIAL_WWW_RE, _SOCIAL_LINKEDIN_RE, _SOCIAL_GITHUB_RE):
+            for match in pattern.finditer(line):
+                candidates.append(match.group(0))
+    # Also catch LinkedIn profile URLs that live in footers or right-hand columns later in reading order.
+    for match in _SOCIAL_MD_LINK_RE.finditer(text):
+        target = match.group(1)
+        if re.search(r"linkedin\.com/(?:in|pub)/", target, flags=re.I):
+            candidates.append(target)
+    for match in _SOCIAL_LINKEDIN_RE.finditer(text):
+        candidates.append(match.group(0))
+    return normalize_social(candidates)
+
+
+def parse_summary(lines: list[str]) -> str:
+    """Extract a multi-line Professional Summary / Profile paragraph without altering headline."""
+    found = section_start(lines, SUMMARY_HEADINGS)
+    if not found:
+        return ""
+    start, remainder = found
+    break_keys = {heading_key(h) for h in SECTION_BREAKS}
+    collected: list[str] = []
+    if remainder.strip():
+        collected.append(clean_cv_line(remainder))
+    for line in lines[start + 1:]:
+        raw = line.strip()
+        if not raw:
+            continue
+        cleaned = clean_cv_line(raw)
+        if not cleaned:
+            continue
+        if len(raw) <= 120 and not BULLET_RE.match(raw):
+            key = heading_key(cleaned)
+            if key in break_keys or heading_remainder(raw, break_keys):
+                break
+        if _looks_like_structured_dated_role_entry(raw, DATE_PATTERN):
+            break
+        if EMAIL_RE.fullmatch(cleaned):
+            continue
+        if _SOCIAL_URL_RE.fullmatch(cleaned) or _SOCIAL_LINKEDIN_RE.fullmatch(cleaned):
+            continue
+        collected.append(cleaned)
+        if sum(len(part) for part in collected) > 1500:
+            break
+    summary = re.sub(r"\s+", " ", " ".join(collected)).strip(" |·-")
+    if len(summary) > 1500:
+        summary = summary[:1500].rsplit(" ", 1)[0] or summary[:1500]
+    return summary
+
+
+def _parse_certification_line(line: str) -> dict | None:
+    bullet_match = BULLET_RE.match(line.strip())
+    raw = bullet_match.group(1).strip() if bullet_match else line.strip()
+    raw = re.sub(r"\s+", " ", raw).strip(" ·|")
+    if not raw or len(raw) < 3:
+        return None
+    if re.fullmatch(rf"(?:{DATE_RANGE}|{_DATE_ENDPOINT})", raw, flags=re.I):
+        return {"title": "", "subtitle": "", "dates": raw, "location": "", "bullets": []}
+
+    title = issuer = dates = ""
+    if "|" in raw:
+        parts = [clean_cv_line(part) for part in raw.split("|") if clean_cv_line(part)]
+        if len(parts) >= 3:
+            title, issuer, dates = parts[0], parts[1], parts[2]
+        elif len(parts) == 2:
+            title = parts[0]
+            if _CERT_DATE_RE.fullmatch(parts[1]):
+                dates = parts[1]
+            else:
+                issuer = parts[1]
+        elif parts:
+            title = parts[0]
+    else:
+        working = raw
+        # Peel a trailing parenthesized year/date or (Issuer, Year).
+        paren = re.search(r"\s*\(([^()]{2,80})\)\s*$", working)
+        if paren:
+            inside = paren.group(1).strip()
+            date_match = _CERT_DATE_RE.search(inside)
+            if _CERT_DATE_RE.fullmatch(inside):
+                dates = inside
+                working = working[:paren.start()].strip(" ,;-–—")
+            elif date_match:
+                dates = date_match.group(0).strip()
+                before_date = inside[:date_match.start()].strip(" ,;-–—")
+                if before_date:
+                    issuer = before_date
+                working = working[:paren.start()].strip(" ,;-–—")
+
+        # Peel a trailing date/year not in parentheses.
+        if not dates:
+            tail_date = re.search(rf"(?:[\s,;|]+|[\s]*[–—−-]\s*)({DATE_RANGE}|{_DATE_ENDPOINT})\s*$", working, flags=re.I)
+            if tail_date:
+                dates = tail_date.group(1).strip()
+                working = working[:tail_date.start()].strip(" ,;-–—|")
+
+        # Split remaining `Title — Issuer` or `Title - Issuer` or `Title, Issuer`.
+        dash_parts = re.split(r"\s+[—–-]\s+", working, maxsplit=1)
+        if len(dash_parts) == 2 and dash_parts[0].strip() and dash_parts[1].strip():
+            title = clean_cv_line(dash_parts[0])
+            if not issuer:
+                issuer = clean_cv_line(dash_parts[1])
+        elif "," in working and not issuer:
+            left, right = working.rsplit(",", 1)
+            if left.strip() and right.strip() and len(right.strip()) <= 70:
+                title = clean_cv_line(left)
+                issuer = clean_cv_line(right)
+            else:
+                title = clean_cv_line(working)
+        else:
+            title = clean_cv_line(working)
+
+    if not title and not issuer:
+        return None
+    return {
+        "title": title[:160],
+        "subtitle": issuer[:160],
+        "dates": dates[:80],
+        "location": "",
+        "bullets": [],
+    }
+
+
+def parse_certifications(lines: list[str]) -> list[dict]:
+    """Extract Certifications & Courses entries without leaking into experience, education, or skills."""
+    found = section_start(lines, CERTIFICATION_HEADINGS)
+    if not found:
+        return []
+    start, remainder = found
+    break_keys = {heading_key(h) for h in SECTION_BREAKS}
+    section_lines: list[str] = []
+    if remainder.strip():
+        section_lines.append(remainder.strip())
+    for line in lines[start + 1:]:
+        raw = line.strip()
+        if not raw:
+            continue
+        cleaned = clean_cv_line(raw)
+        if not cleaned:
+            continue
+        if len(raw) <= 120 and not BULLET_RE.match(raw):
+            key = heading_key(cleaned)
+            if key in break_keys or heading_remainder(raw, break_keys):
+                break
+        section_lines.append(raw)
+
+    entries: list[dict] = []
+    for raw in section_lines:
+        parsed = _parse_certification_line(raw)
+        if not parsed:
+            continue
+        if not parsed["title"] and not parsed["subtitle"] and parsed["dates"]:
+            if entries and not entries[-1]["dates"]:
+                entries[-1]["dates"] = parsed["dates"]
+            continue
+        entries.append(parsed)
+    return entries[:16]
+
+
 def rules_fields(text: str) -> dict:
     """What the deterministic reader can see in a CV, before anything is written down."""
+    social = extract_social_links(text)
     cleaned = normalize_cv_text(text)
     lines = cv_lines(cleaned)
     email_match = EMAIL_RE.search(cleaned)
     phone = extract_phone(cleaned)
     candidate_name = parsed_name(lines)
+    summary = parse_summary(lines)
+    certifications = parse_certifications(lines)
     lower = cleaned.lower()
     skills: list[str] = []
     for key, label in KNOWN_SKILLS.items():
@@ -3036,10 +3312,13 @@ def rules_fields(text: str) -> dict:
         "email": email_match.group(0) if email_match else "",
         "phone": phone,
         "headline": headline,
+        "summary": summary,
+        "social": social,
         "location": location,
         "skills": normalize_skills(skills),
         "experiences": experiences,
         "education": parse_education(lines),
+        "certifications": certifications,
         "projects": [],
         "languages": parse_languages(lines),
         "source_excerpt": "\n".join(lines[:180]),
@@ -3055,9 +3334,12 @@ def parse_profile(text: str) -> dict:
         "phone": str(fields.get("phone", "")).strip()[:80],
         "location": str(fields.get("location", "")).strip()[:100],
         "headline": str(fields.get("headline", "")).strip()[:220],
+        "summary": str(fields.get("summary", "")).strip()[:1500],
+        "social": normalize_social(fields.get("social", [])),
         "skills": normalize_skills(fields.get("skills", [])),
         "experiences": normalize_records(fields.get("experiences", []), 8),
         "education": normalize_records(fields.get("education", []), 6),
+        "certifications": normalize_records(fields.get("certifications", []), 16),
         "projects": normalize_records(fields.get("projects", []), 6),
         "languages": normalize_skills(fields.get("languages", [])),
         "source_excerpt": str(fields.get("source_excerpt", "")).strip()[:12000],
@@ -3124,17 +3406,29 @@ def ai_hybrid_profile(text: str, uploaded_file: str, workspace_token: str) -> tu
     candidates this code computed, or answers a bounded question about them. If TypeSafe is
     unreachable or disabled, the rules' reading is returned unchanged with zero network calls.
     """
+    raw_social = extract_social_links(text)
     cleaned = normalize_cv_text(text)
     if ai_reader is None:
-        return write_profile({**parse_profile(cleaned), "uploaded_file": uploaded_file}, workspace_token), ["ai module missing"]
+        fields = parse_profile(cleaned)
+        if raw_social:
+            fields["social"] = normalize_social([*fields.get("social", []), *raw_social])
+        return write_profile({**fields, "uploaded_file": uploaded_file}, workspace_token), ["ai module missing"]
     enabled_fn = getattr(ai_reader, "enabled", None)
     if callable(enabled_fn) and not enabled_fn():
-        return write_profile({**parse_profile(cleaned), "uploaded_file": uploaded_file}, workspace_token), ["ai disabled"]
+        fields = parse_profile(cleaned)
+        if raw_social:
+            fields["social"] = normalize_social([*fields.get("social", []), *raw_social])
+        return write_profile({**fields, "uploaded_file": uploaded_file}, workspace_token), ["ai disabled"]
     api_key_fn = getattr(ai_reader, "api_key", None)
     if callable(api_key_fn) and not str(api_key_fn() or "").strip():
-        return write_profile({**parse_profile(cleaned), "uploaded_file": uploaded_file}, workspace_token), ["ai disabled"]
+        fields = parse_profile(cleaned)
+        if raw_social:
+            fields["social"] = normalize_social([*fields.get("social", []), *raw_social])
+        return write_profile({**fields, "uploaded_file": uploaded_file}, workspace_token), ["ai disabled"]
 
     fields = parse_profile(cleaned)
+    if raw_social:
+        fields["social"] = normalize_social([*fields.get("social", []), *raw_social])
     lines = cv_lines(cleaned)
     units = ai_reader.merge_units(lines)
     notes: list[str] = []
@@ -3524,22 +3818,27 @@ def tailored_evidence(profile: dict, job: dict) -> tuple[dict, dict]:
 def cv_content_typst(profile: dict, job: dict | None = None) -> tuple[str, dict]:
     if job:
         tailored, tailoring = tailored_evidence(profile, job)
-        summary = f"{tailored.get('headline') or 'Professional profile'}. This application version orders only approved evidence against the selected {job.get('title', 'role')} listing."
+        profile_summary = str(tailored.get("summary") or "").strip()
+        summary = profile_summary or f"{tailored.get('headline') or 'Professional profile'}. This application version orders only approved evidence against the selected {job.get('title', 'role')} listing."
     else:
         # The primary freebie is a faithful, candidate-approved CV. It does not imply an
         # application or reorder the person's evidence around a listing they did not choose.
         tailored = {**profile}
         tailoring = {"mode": "Candidate-approved CV in its original record order.", "matched_terms": [], "foregrounded_evidence": [], "unverified_terms": [], "evidence_map": []}
-        summary = tailored.get("headline") or "Candidate-approved professional profile."
-    contact_parts = [value for value in [tailored.get("email"), tailored.get("phone")] if value]
+        profile_summary = str(tailored.get("summary") or "").strip()
+        summary = profile_summary or tailored.get("headline") or "Candidate-approved professional profile."
+    social_links = normalize_social(tailored.get("social", []))
+    social_displays = [_social_display(url) for url in social_links]
+    social_typst = "(" + ", ".join(f"({typst_string(url)}, {typst_string(_social_display(url))})" for url in social_links) + ("," if social_links else "") + ")"
+    contact_parts = [value for value in [tailored.get("email"), tailored.get("phone"), *social_displays] if value]
     contact = " | ".join(contact_parts) or "Contact details to be confirmed"
     skills = tailored.get("skills", [])
     sections: list[str] = []
-    skill_bullets = ", ".join(skills) if skills else "Add verified skills before using this CV."
+    skill_line = ", ".join(skills) if skills else "Add verified skills before using this CV."
     sections.append("""    (
       title: "Core Competencies",
-      entries: ((title: "Verified skills", subtitle: "", bullets: (%s,)),),
-    )""" % typst_string(skill_bullets))
+      prose: %s,
+    )""" % typst_content(skill_line))
 
     def render_entries(records: list[dict]) -> str:
         entries = []
@@ -3561,6 +3860,8 @@ def cv_content_typst(profile: dict, job: dict | None = None) -> tuple[str, dict]
         sections.append("    (\n      title: \"Projects\",\n      entries: (\n%s\n      ),\n    )" % render_entries(tailored["projects"]))
     if tailored.get("education"):
         sections.append("    (\n      title: \"Education\",\n      entries: (\n%s\n      ),\n    )" % render_entries(tailored["education"]))
+    if tailored.get("certifications"):
+        sections.append("    (\n      title: \"Certifications & Courses\",\n      entries: (\n%s\n      ),\n    )" % render_entries(tailored["certifications"]))
     if tailored.get("languages"):
         sections.append("""    (
       title: "Languages",
@@ -3576,7 +3877,7 @@ def cv_content_typst(profile: dict, job: dict | None = None) -> tuple[str, dict]
   location: {typst_string(tailored.get("location") or "")},
   email: {typst_string(tailored.get("email"))},
   phone: {typst_string(tailored.get("phone"))},
-  social: (),
+  social: {social_typst},
   contact: {typst_content(contact)},
   contact-items: ({", ".join(typst_content(item) for item in contact_items)},),
   doc-title: "Curriculum Vitae",
@@ -3725,13 +4026,16 @@ def write_docx(path: Path, paragraphs: list[str], title: str) -> None:
 def cv_docx(profile: dict, job: dict | None, output: Path) -> dict:
     if job:
         tailored, tailoring = tailored_evidence(profile, job)
-        profile_copy = f"{tailored.get('headline') or 'Professional profile'}. This application version orders only approved evidence against the selected {job.get('title', 'role')} listing."
+        profile_summary = str(tailored.get("summary") or "").strip()
+        profile_copy = profile_summary or f"{tailored.get('headline') or 'Professional profile'}. This application version orders only approved evidence against the selected {job.get('title', 'role')} listing."
     else:
         tailored = {**profile}
         tailoring = {"mode": "Candidate-approved CV in its original record order.", "matched_terms": [], "foregrounded_evidence": [], "unverified_terms": [], "evidence_map": []}
-        profile_copy = tailored.get("headline") or "Candidate-approved professional profile."
+        profile_summary = str(tailored.get("summary") or "").strip()
+        profile_copy = profile_summary or tailored.get("headline") or "Candidate-approved professional profile."
     title = "Curriculum Vitae"
-    contact = " | ".join(value for value in (tailored.get("email"), tailored.get("phone"), tailored.get("location")) if value)
+    social_displays = [_social_display(url) for url in normalize_social(tailored.get("social", []))]
+    contact = " | ".join(value for value in (tailored.get("email"), tailored.get("phone"), *social_displays, tailored.get("location")) if value)
     paragraphs = [word_paragraph(title, style="Title", centered=True), word_paragraph(tailored.get("name") or "Candidate", style="Subtitle", centered=True)]
     if tailored.get("headline"):
         paragraphs.append(word_paragraph(tailored["headline"], style="Meta", centered=True))
@@ -3756,6 +4060,7 @@ def cv_docx(profile: dict, job: dict | None, output: Path) -> dict:
     add_records("Experience", tailored.get("experiences", []))
     add_records("Projects", tailored.get("projects", []))
     add_records("Education", tailored.get("education", []))
+    add_records("Certifications & Courses", tailored.get("certifications", []))
     if tailored.get("languages"):
         paragraphs.extend([word_paragraph("Languages", style="Heading1"), word_paragraph(" • ".join(tailored["languages"]))])
     write_docx(output, paragraphs, title)
@@ -3892,12 +4197,17 @@ def generate_documents(profile: dict, job_id: str, owner_email: str | None = Non
 def _ingest_cv_text(raw_text: str, filename: str, token: str) -> dict:
     """Clean, persist, and parse extracted or pasted CV text in the caller's workspace."""
     ensure_workspace(token)
+    raw_social = extract_social_links(raw_text)
     cleaned_text = normalize_cv_text(raw_text)
     (workspace_root(token) / "extracted_cv.txt").write_text(cleaned_text, encoding="utf-8")
     if ai_reader is not None and ai_reader.enabled():
         profile, notes = ai_hybrid_profile(cleaned_text, filename, token)
     else:
         profile, notes = profile_from_text(cleaned_text, filename, token), []
+    if raw_social:
+        merged_social = normalize_social([*profile.get("social", []), *raw_social])
+        if merged_social != profile.get("social", []):
+            profile = write_profile({**profile, "social": merged_social}, token)
     used_ai = bool(notes) and not any(
         note.startswith("rules only") or note in {"ai module missing", "ai disabled"}
         for note in notes
@@ -4042,7 +4352,7 @@ class FieldNotesHandler(SimpleHTTPRequestHandler):
                     return self.send_json({"scan": True, "message": SCAN_MESSAGE, "extracted_text": "", "warning": SCAN_MESSAGE}, headers=headers)
                 if len(re.findall(r"[^\W\d_]{2,}", cleaned_text)) < MIN_USEFUL_WORDS:
                     return self.send_json({"scan": True, "message": EMPTY_MESSAGE, "extracted_text": cleaned_text, "warning": EMPTY_MESSAGE}, headers=headers)
-                return self.send_json(_ingest_cv_text(cleaned_text, name, token), headers=headers)
+                return self.send_json(_ingest_cv_text(raw_text, name, token), headers=headers)
             if path == "/api/import-text":
                 raw_input = body.get("text")
                 if not isinstance(raw_input, str) or not raw_input.strip():
@@ -4060,7 +4370,7 @@ class FieldNotesHandler(SimpleHTTPRequestHandler):
                 token, headers = self.browser_workspace()
                 destination = workspace_uploads(token) / (datetime.now().strftime("%Y%m%d-%H%M%S-") + filename)
                 destination.write_bytes(encoded_bytes)
-                return self.send_json(_ingest_cv_text(cleaned_text, filename, token), headers=headers)
+                return self.send_json(_ingest_cv_text(raw_input, filename, token), headers=headers)
             token, headers = self.browser_workspace()
             if path == "/api/reset":
                 new_token, reset_headers = reset_workspace(token)

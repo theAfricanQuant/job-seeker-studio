@@ -51,7 +51,9 @@ LABELS = {
 HEADING_KEYS = (
     "workexperience", "professionalexperience", "experience", "career", "employmenthistory",
     "education", "languages", "languageskills", "skills", "keyskills", "technicalskills",
-    "corecompetencies", "profile", "summary", "professionalprofile", "personaldata",
+    "corecompetencies", "profile", "summary", "executivesummary", "professionalsummary",
+    "professionalprofile", "about", "aboutme", "personaldata",
+    "certifications", "certificationscourses", "licensescertifications", "courses", "training",
 )
 
 _QUESTION = {

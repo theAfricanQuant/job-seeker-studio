@@ -5,7 +5,7 @@
 #set text(hyphenate: false, font: "Liberation Serif", size: 10pt)
 #set page(paper: "a4", margin: (x: 1.6cm, y: 1.4cm))
 #set par(justify: false, leading: 0.62em)
-#show heading.where(level: 2): it => block(breakable: false, above: 7pt, below: 3pt)[
+#show heading.where(level: 2): it => block(breakable: false, above: 11pt, below: 4pt)[
   #text(size: 11pt, weight: "bold", fill: black)[#upper(it.body)]
 ]
 #let sec(t) = [#heading(level: 2)[#t]]
