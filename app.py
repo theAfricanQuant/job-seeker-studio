@@ -1774,13 +1774,39 @@ def section_index(lines: list[str], names: tuple[str, ...], after: int = 0) -> i
     return found[0] if found else None
 
 
+_LEGAL_SUFFIX_RE = re.compile(
+    r"^(?:S\.?A\.?(?:\s+de\s+C\.?V\.?)?|S\.?L\.?|S\.?R\.?L\.?|S\.?p\.?A\.?|S\.?A\.?S\.?|"
+    r"Inc\.?|Ltd\.?|LLC|LLP|LP|GmbH|AG|Corp\.?|PLC|B\.?V\.?|N\.?V\.?|Co\.?|C\.?A\.?|"
+    r"Pvt\.?|Pty\.?|SE|KG|OHG)(?:\s*\([^)]*\))?\.?$",
+    re.I,
+)
+
+
+def _last_top_level_dash(value: str) -> re.Match | None:
+    """Return the rightmost ` — ` or ` – ` outside parentheses/brackets."""
+    last = None
+    for match in re.finditer(r"\s+[—–]\s+", value):
+        prefix = value[:match.start()]
+        if prefix.count("(") == prefix.count(")") and prefix.count("[") == prefix.count("]"):
+            last = match
+    return last
+
+
 def split_trailing_place(value: str) -> tuple[str, str]:
-    """Peel a trailing "City, Country" off an organisation or school name."""
+    """Peel a trailing place off an organisation or school name without breaking legal suffixes."""
     cleaned = re.sub(r"\b([A-Z][\w'’-]*(?:, [A-Z][\w'’-]*)?)\s+\1\b", r"\1", clean_cv_line(value))
+    last_dash = _last_top_level_dash(cleaned)
+    if last_dash is not None:
+        left = clean_cv_line(cleaned[:last_dash.start()])
+        right = clean_cv_line(cleaned[last_dash.end():])
+        if left and right and not right[0].islower() and not _LEGAL_SUFFIX_RE.match(right):
+            return left, right
     pieces = [piece.strip() for piece in cleaned.split(",") if piece.strip()]
     if len(pieces) < 2:
         return cleaned, ""
-    take = 2 if len(pieces) >= 3 and pieces[-1].lower().strip(".") in COUNTRY_WORDS else 1
+    if _LEGAL_SUFFIX_RE.match(pieces[-1]):
+        return cleaned, ""
+    take = 2 if len(pieces) >= 3 and pieces[-1].lower().strip(".") in COUNTRY_WORDS and not _LEGAL_SUFFIX_RE.match(pieces[-2]) else 1
     return clean_cv_line(", ".join(pieces[:-take])), clean_cv_line(", ".join(pieces[-take:]))
 
 
@@ -2187,9 +2213,13 @@ def _is_pre_date_header_line(chunk: list[str], index: int, date_pattern: re.Patt
     """True when `chunk[index]` is a role/employer header line rather than a bullet or wrapped achievement tail."""
     raw = chunk[index].strip()
     cleaned = clean_cv_line(raw)
-    if not cleaned or len(cleaned) > 120 or BULLET_RE.match(raw) or date_pattern.search(raw):
+    if not cleaned or BULLET_RE.match(raw) or date_pattern.search(raw):
         return False
     has_explicit_delim = _has_structured_header_delimiters(raw, date_pattern)
+    has_dash_header = bool(re.search(r"\s+[—–]\s+", cleaned)) and not _ends_sentence_punctuation(cleaned)
+    max_len = 220 if (has_explicit_delim or has_dash_header) else 120
+    if len(cleaned) > max_len:
+        return False
     if not (
         cleaned[0].isupper() or _CAMEL_BRAND_START_RE.match(cleaned)
         or has_explicit_delim or _has_dashed_role_header_parts(cleaned)
@@ -2547,7 +2577,11 @@ def parse_education(lines: list[str]) -> list[dict]:
     records: list[dict] = []
     degree_pattern = re.compile(
         r"\b(?:MBA|M\.?S\.?c\.?|MA|M\.?Eng\.?|B\.?S\.?c\.?|B\.?Eng\.?|BA|Bachelor|Master|Máster|"
-        r"Grado|Licenciatura|Ingenier[íi]a|PhD|Ph\.D\.?|Doctorate|Doctorado|Dipl\.?-Ing\.?|Certificate|Diploma|HND|OND|PGD)\b",
+        r"Grado|Licenciatura|Ingenier[íi]a|Ingenier[oa]|"
+        r"(?:Electrical|Mechanical|Civil|Industrial|Computer|Software|Systems|Chemical|"
+        r"Electronic(?:s)?|Telecommunications?|Petroleum|Environmental|Biomedical|"
+        r"Aerospace|Nuclear|Structural|Mining|Mechatronics?|Agricultural|Materials?)\s+Engineer(?:ing)?|"
+        r"PhD|Ph\.D\.?|Doctorate|Doctorado|Dipl\.?-Ing\.?|Certificate|Diploma|HND|OND|PGD)\b",
         re.I,
     )
     junk_pattern = re.compile(r"\b(?:Thesis|Dissertation|Graduated|Grade|Grades|Result|Results|Modules|Distance|Award|Awards|Ref|Ref\.|Project|Projects)\b.*$", re.I)
@@ -2723,7 +2757,27 @@ def language_entry(clean: str) -> str:
         or not re.fullmatch(rf"{LETTER}(?:{LETTER}|[' -]){{1,24}}", name)
     ):
         return ""
-    rest = clean[len(tokens[0]):].strip(" -–—:·|,.;()[]")
+    rest = clean[len(tokens[0]):].strip(" -–—:·|,.;")
+    while len(rest) >= 2 and ((rest[0] == "(" and rest[-1] == ")") or (rest[0] == "[" and rest[-1] == "]")):
+        open_ch, close_ch = rest[0], rest[-1]
+        depth = 0
+        wraps_all = True
+        for pos, ch in enumerate(rest):
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0 and pos < len(rest) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all and depth == 0:
+            rest = rest[1:-1].strip(" -–—:·|,.;")
+        else:
+            break
+    while rest.startswith(("(", "[")) and rest.count(rest[0]) > rest.count(")" if rest[0] == "(" else "]"):
+        rest = rest[1:].strip(" -–—:·|,.;")
+    while rest.endswith((")", "]")) and rest.count(rest[-1]) > rest.count("(" if rest[-1] == ")" else "["):
+        rest = rest[:-1].strip(" -–—:·|,.;")
     level = ""
     words = rest.split()
     for position in range(len(words)):

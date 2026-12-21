@@ -1064,6 +1064,119 @@ def check_ai_network_guard(app, temp_dir: Path, failures: list[str]) -> None:
                 os.environ[key] = value
 
 
+def check_slice2_parser_and_ats_plain(app, temp_dir: Path, failures: list[str]) -> None:
+    """Synthetic regression coverage for Slice 2 parser and ats-plain.typ fixes."""
+    # 1. Long (>120 char) delimited pre-date header + em-dash/legal-suffix org/location splits
+    #    + Engineer degree with bare year + balanced parenthetical language proficiency.
+    long_header = (
+        "Senior Electrical Engineer / Independent Technical Advisor / QA Lead | "
+        "Solstice Grid, S.A. / Meridian Telemetry (Norte, Coast) — Valverde, Norte"
+    )
+    assert len(long_header) > 120, f"expected synthetic header > 120 chars, got {len(long_header)}"
+    long_prose = (
+        "Delivered cross-functional reliability audits for regional substation protection schemes "
+        "while mentoring junior field engineers across multiple industrial client sites."
+    )
+    synthetic_cv = "\n".join([
+        "Mateo Delgado",
+        "Valverde, Norte, Fictionalia | mateo.delgado@example.test | +1 555 010 2030",
+        "PROFESSIONAL EXPERIENCE",
+        long_header,
+        "Dec 2018 – Present",
+        "• Led technical advisory for low-voltage distribution compliance.",
+        "• Audited operational telemetry in English with 99% accuracy.",
+        "Project Director | Harbor Works, S.A. / Solstice Grid — Valverde, Norte",
+        "Aug 2016 – Oct 2016",
+        "• Managed structural restoration inspections across regional facilities.",
+        "Engineering Intern | Apex Energy, S.A. (APEX) — North Terminal",
+        "Feb 2014 – Aug 2015",
+        "• Evaluated electrical load distribution for central workshop panels.",
+        long_prose,
+        "Jan 2013 – Dec 2013",
+        "EDUCATION",
+        "Electrical Engineer | National Polytechnic Institute",
+        "2006",
+        "Mechanical Engineer | Coastal Technical College",
+        "2004 – 2005",
+        "Ingeniero Civil | Sierra State University",
+        "2003",
+        "LANGUAGES",
+        "• Spanish: Native • English: Advanced (Professional / Technical & Corporate Work)",
+        "German (fluent)",
+        "French (intermediate",
+        "Portuguese native)",
+    ])
+    profile = app.parse_profile(synthetic_cv)
+    if profile["headline"] != "Senior Electrical Engineer / Independent Technical Advisor / QA Lead":
+        failures.append(f"slice2 headline mismatch: {profile['headline']!r}")
+    roles = profile["experiences"]
+    if len(roles) != 3:
+        failures.append(f"slice2 expected 3 roles (long delimited kept, long prose rejected), got {len(roles)}: {roles!r}")
+    else:
+        r0, r1, r2 = roles
+        if r0["dates"] != "Dec 2018 – Present" or len(r0["bullets"]) != 2:
+            failures.append(f"slice2 role 1 mismatch: {r0!r}")
+        if r0["subtitle"] != "Solstice Grid, S.A. / Meridian Telemetry (Norte, Coast)" or r0["location"] != "Valverde, Norte":
+            failures.append(f"slice2 role 1 org/location split mismatch: {r0!r}")
+        if r1["subtitle"] != "Harbor Works, S.A. / Solstice Grid" or r1["location"] != "Valverde, Norte":
+            failures.append(f"slice2 role 2 org/location split mismatch: {r1!r}")
+        if r2["subtitle"] != "Apex Energy, S.A. (APEX)" or r2["location"] != "North Terminal":
+            failures.append(f"slice2 role 3 legal-suffix split mismatch: {r2!r}")
+
+    # 2. Direct split_trailing_place legal-suffix and em-dash cases.
+    place_cases = [
+        ("Solstice Grid — Valverde, Norte", ("Solstice Grid", "Valverde, Norte")),
+        ("Apex Energy, S.A. (APEX) — North Terminal", ("Apex Energy, S.A. (APEX)", "North Terminal")),
+        ("Harbor Labs, Inc.", ("Harbor Labs, Inc.", "")),
+        ("Acme Systems, LLC", ("Acme Systems, LLC", "")),
+        ("Solstice Grid, S.A., Madrid", ("Solstice Grid, S.A.", "Madrid")),
+        ("Nordic Tech, GmbH, Berlin, Germany", ("Nordic Tech, GmbH", "Berlin, Germany")),
+    ]
+    for raw, expected in place_cases:
+        got = app.split_trailing_place(raw)
+        if got != expected:
+            failures.append(f"slice2 split_trailing_place({raw!r}): got {got!r}, expected {expected!r}")
+
+    # 3. Engineer degree titles with bare year on the next line.
+    edu = profile["education"]
+    if len(edu) != 3:
+        failures.append(f"slice2 expected 3 education entries, got {len(edu)}: {edu!r}")
+    else:
+        got_edu = [(e["title"], e["subtitle"], e["dates"]) for e in edu]
+        expected_edu = [
+            ("Electrical Engineer", "National Polytechnic Institute", "2006"),
+            ("Mechanical Engineer", "Coastal Technical College", "2004 – 2005"),
+            ("Ingeniero Civil", "Sierra State University", "2003"),
+        ]
+        if got_edu != expected_edu:
+            failures.append(f"slice2 education mismatch: got {got_edu!r}, expected {expected_edu!r}")
+
+    # 4. Balanced parentheses preserved and unmatched brackets stripped in languages.
+    expected_langs = [
+        "Spanish — native",
+        "English — Advanced (Professional / Technical & Corporate Work)",
+        "German — fluent",
+        "French — intermediate",
+        "Portuguese — native",
+    ]
+    if profile["languages"] != expected_langs:
+        failures.append(f"slice2 languages mismatch: got {profile['languages']!r}, expected {expected_langs!r}")
+
+    # 5. ats-plain.typ date/location separator check (compiled PDF via Typst).
+    studio_dir = temp_dir / "slice2_ats_plain"
+    studio_dir.mkdir(parents=True, exist_ok=True)
+    studio_path, _ = app.prepare_cv_studio(studio_dir, profile)
+    pdf_path, error = app.compile_cv_studio(studio_path, "ats-plain")
+    if not pdf_path or not pdf_path.exists():
+        failures.append(f"slice2 ats-plain Typst compile failed: {error}")
+    else:
+        pdf_text = app.extract_text(pdf_path)
+        if "(Aug 2016 – Oct 2016)Valverde" in pdf_text or "(Dec 2018 – Present)Valverde" in pdf_text:
+            failures.append(f"slice2 ats-plain glued date and location without separator: {pdf_text!r}")
+        if "(Dec 2018 – Present) · Valverde, Norte" not in pdf_text:
+            failures.append(f"slice2 ats-plain missing ' · ' separator between dates and location: {pdf_text!r}")
+
+
 def main() -> None:
     app = load_app()
     failures: list[str] = []
@@ -1278,6 +1391,7 @@ def main() -> None:
         check_compact_inline_pipe_and_markdown_cvs(app, failures)
         check_hard_text_fixtures(app, failures)
         check_docx_tabs_and_breaks(app, temp_dir, failures)
+        check_slice2_parser_and_ats_plain(app, temp_dir, failures)
         check_ai_network_guard(app, temp_dir, failures)
 
     if failures:
